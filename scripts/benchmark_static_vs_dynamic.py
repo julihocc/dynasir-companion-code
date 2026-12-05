@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.integrate import odeint
-from scipy.optimize import minimize
+from scipy.optimize import differential_evolution, minimize
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 try:
@@ -202,38 +202,50 @@ def fit_static_sird(
     train = data_df.iloc[:n_train].copy()
     test = data_df.iloc[n_train:n_train + eval_steps].copy()
 
+    # Onset initial conditions for fitting the training trajectory
     population = float(train["N"].iloc[0])
     i0 = float(train["I"].iloc[0])
     r0 = float(train["R"].iloc[0])
     d0 = float(train["D"].iloc[0])
     s0 = float(population - i0 - r0 - d0)
+    c_obs = train["C"].to_numpy()
+    d_obs = train["D"].to_numpy()
 
     def objective(params):
         beta, gamma, mu = params
-        if any(p <= 0 or p >= 1 for p in params):
-            return 1e12
         try:
-            _, i_pred, r_pred, d_pred = simulate_static_sird(
+            _, i_sim, r_sim, d_sim = simulate_static_sird(
                 s0, i0, r0, d0, population, beta, gamma, mu, len(train)
             )
-            c_pred = i_pred + r_pred + d_pred
-            return float(
-                np.sum((c_pred - train["C"].to_numpy()) ** 2)
-                + np.sum((d_pred - train["D"].to_numpy()) ** 2)
-            )
+            c_sim = i_sim + r_sim + d_sim
+            return float(np.sum((c_sim - c_obs) ** 2) + np.sum((d_sim - d_obs) ** 2))
         except Exception:
-            return 1e12
+            return 1e18
 
-    result = minimize(objective, x0=[0.5, 0.1, 0.01], method="Nelder-Mead", options={"maxiter": 5000})
+    # Global, seeded optimizer: same result regardless of Python/scipy version
+    bounds = [(1e-4, 0.999)] * 3
+    result = differential_evolution(
+        objective, bounds, seed=0, maxiter=1000, tol=1e-9,
+        popsize=10, mutation=(0.5, 1.0), recombination=0.7, workers=1,
+    )
     beta_fit, gamma_fit, mu_fit = result.x
 
-    _, i_all, r_all, d_all = simulate_static_sird(
-        s0, i0, r0, d0, population, beta_fit, gamma_fit, mu_fit, len(data_df)
-    )
-    c_all = i_all + r_all + d_all
+    # Project forward from training endpoint state (as stated in the Methods)
+    pop_e = float(train["N"].iloc[-1])
+    i_e = float(train["I"].iloc[-1])
+    r_e = float(train["R"].iloc[-1])
+    d_e = float(train["D"].iloc[-1])
+    s_e = float(pop_e - i_e - r_e - d_e)
 
-    c_pred = c_all[n_train:n_train + len(test)]
-    d_pred = d_all[n_train:n_train + len(test)]
+    _, i_proj, r_proj, d_proj = simulate_static_sird(
+        s_e, i_e, r_e, d_e, pop_e, beta_fit, gamma_fit, mu_fit, len(test) + 1
+    )
+    c_proj = i_proj + r_proj + d_proj
+    # Anchor cumulative series at observed training endpoint to ensure continuity
+    c_anchor = float(train["C"].iloc[-1])
+    d_anchor = float(train["D"].iloc[-1])
+    c_pred = c_anchor + (c_proj[1:] - c_proj[0])
+    d_pred = d_anchor + (d_proj[1:] - d_proj[0])
 
     return {
         "name": "Static SIRD",
@@ -415,7 +427,32 @@ def fit_dynamic_sird(
 # Reporting
 # ---------------------------------------------------------------------------
 
-def build_results_table(results: list[dict]) -> pd.DataFrame:
+def _incident_metrics(res: dict, incidence_df: pd.DataFrame | None) -> dict[str, float]:
+    """Daily-incidence (new-count) MAE/MAPE, as reported in the main results
+    table. The actual increments are dynasir's smoothed dC/dD feature columns;
+    the forecast increments are first differences of the cumulative forecast
+    anchored at the last observed training value (so the first horizon step is
+    forecast[0] - last_train_value). Falls back to differencing the observed
+    cumulative series if the dC/dD columns are unavailable."""
+    test = res["test"]
+    train = res["train"]
+    out: dict[str, float] = {}
+    for comp, dcol, suffix in [("C", "dC", "cases"), ("D", "dD", "deaths")]:
+        pred = np.asarray(res["pred"][comp], dtype=float)[: len(test)]
+        anchor = float(train[comp].iloc[-1])
+        inc_pred = np.diff(np.concatenate([[anchor], pred]))
+        if incidence_df is not None and dcol in incidence_df.columns:
+            inc_true = incidence_df.loc[test.index, dcol].to_numpy(dtype=float)
+        else:
+            inc_true = np.diff(np.concatenate([[anchor], test[comp].to_numpy(dtype=float)]))
+        out[f"mae_incident_{suffix}"] = float(mean_absolute_error(inc_true, inc_pred))
+        out[f"mape_incident_{suffix}"] = _safe_mape(inc_true, inc_pred)
+    return out
+
+
+def build_results_table(
+    results: list[dict], incidence_df: pd.DataFrame | None = None
+) -> pd.DataFrame:
     rows = []
 
     for res in results:
@@ -428,20 +465,20 @@ def build_results_table(results: list[dict]) -> pd.DataFrame:
         c_metrics = _compute_metrics(c_true, c_pred)
         d_metrics = _compute_metrics(d_true, d_pred)
 
-        rows.append(
-            {
-                "model": res["name"],
-                "horizon_days": len(test),
-                "mae_cases": c_metrics["mae"],
-                "rmse_cases": c_metrics["rmse"],
-                "mape_cases": c_metrics["mape"],
-                "mae_deaths": d_metrics["mae"],
-                "rmse_deaths": d_metrics["rmse"],
-                "mape_deaths": d_metrics["mape"],
-                "coverage_cases_95": (res.get("coverage") or {}).get("cases_95"),
-                "coverage_deaths_95": (res.get("coverage") or {}).get("deaths_95"),
-            }
-        )
+        row = {
+            "model": res["name"],
+            "horizon_days": len(test),
+            "mae_cases": c_metrics["mae"],
+            "rmse_cases": c_metrics["rmse"],
+            "mape_cases": c_metrics["mape"],
+            "mae_deaths": d_metrics["mae"],
+            "rmse_deaths": d_metrics["rmse"],
+            "mape_deaths": d_metrics["mape"],
+        }
+        row.update(_incident_metrics(res, incidence_df))
+        row["coverage_cases_95"] = (res.get("coverage") or {}).get("cases_95")
+        row["coverage_deaths_95"] = (res.get("coverage") or {}).get("deaths_95")
+        rows.append(row)
 
     df = pd.DataFrame(rows)
     return df
@@ -500,7 +537,7 @@ def main():
         all_results = baseline_results + [dynamic_res]
 
     print("\n[5/5] Building ranked summary...")
-    results_df = build_results_table(all_results)
+    results_df = build_results_table(all_results, incidence_df=container.data)
 
     ranked = results_df.sort_values(by=["mape_cases", "mape_deaths"], ascending=[True, True]).reset_index(drop=True)
 
@@ -524,39 +561,25 @@ def main():
         st = results_df[results_df["model"] == "Static SIRD"].iloc[0]
         dy = results_df[results_df["model"] == "Dynamic SIRD (dynasir)"].iloc[0]
 
+        metric_keys = [
+            ("MAE (Cases)", "mae_cases"),
+            ("RMSE (Cases)", "rmse_cases"),
+            ("MAPE (Cases) %", "mape_cases"),
+            ("MAE (Deaths)", "mae_deaths"),
+            ("RMSE (Deaths)", "rmse_deaths"),
+            ("MAPE (Deaths) %", "mape_deaths"),
+            ("MAE Incident Cases", "mae_incident_cases"),
+            ("MAPE Incident Cases %", "mape_incident_cases"),
+            ("MAE Incident Deaths", "mae_incident_deaths"),
+            ("MAPE Incident Deaths %", "mape_incident_deaths"),
+        ]
         comparison_df = pd.DataFrame(
             {
-                "Metric": [
-                    "MAE (Cases)",
-                    "RMSE (Cases)",
-                    "MAPE (Cases) %",
-                    "MAE (Deaths)",
-                    "RMSE (Deaths)",
-                    "MAPE (Deaths) %",
-                ],
-                "Static SIRD": [
-                    st["mae_cases"],
-                    st["rmse_cases"],
-                    st["mape_cases"],
-                    st["mae_deaths"],
-                    st["rmse_deaths"],
-                    st["mape_deaths"],
-                ],
-                "Dynamic SIRD": [
-                    dy["mae_cases"],
-                    dy["rmse_cases"],
-                    dy["mape_cases"],
-                    dy["mae_deaths"],
-                    dy["rmse_deaths"],
-                    dy["mape_deaths"],
-                ],
+                "Metric": [label for label, _ in metric_keys],
+                "Static SIRD": [st[key] for _, key in metric_keys],
+                "Dynamic SIRD": [dy[key] for _, key in metric_keys],
                 "Improvement": [
-                    calc_improvement(st["mae_cases"], dy["mae_cases"]),
-                    calc_improvement(st["rmse_cases"], dy["rmse_cases"]),
-                    calc_improvement(st["mape_cases"], dy["mape_cases"]),
-                    calc_improvement(st["mae_deaths"], dy["mae_deaths"]),
-                    calc_improvement(st["rmse_deaths"], dy["rmse_deaths"]),
-                    calc_improvement(st["mape_deaths"], dy["mape_deaths"]),
+                    calc_improvement(st[key], dy[key]) for _, key in metric_keys
                 ],
             }
         )

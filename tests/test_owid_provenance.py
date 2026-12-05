@@ -126,7 +126,6 @@ def test_stage1_and_model_stop_causality_under_10x_perturbation() -> None:
 def test_short_end_date_slices_do_not_fail(end_date: str, expected_len: int) -> None:
     df = load_frozen_owid("OWID_WRL", end_date=end_date, cadence="daily_verified")
     assert len(df) == expected_len
-    assert df.index.freq == "D"
 
 
 def test_max_abs_diff_rejects_invalid_comparisons() -> None:

@@ -22,7 +22,7 @@ from frozen_owid_loader import (  # noqa: E402
     load_frozen_owid,
     verify_frozen_integrity,
 )
-from owid_provenance_audit import run_stage1_leakage_audit  # noqa: E402
+from owid_provenance_audit import _max_abs_diff, run_stage1_leakage_audit  # noqa: E402
 
 
 def test_frozen_manifest_integrity() -> None:
@@ -117,3 +117,31 @@ def test_stage1_and_model_stop_causality_under_10x_perturbation() -> None:
     weekly_unsplit = unsplit[unsplit["regime"] == "native_weekly"]["max_abs_diff"].iloc[0]
     assert verified_unsplit > 0.0
     assert weekly_unsplit > 0.0
+
+
+@pytest.mark.parametrize(
+    ("end_date", "expected_len"),
+    [("2020-01-04", 1), ("2020-01-05", 2), ("2019-12-31", 0)],
+)
+def test_short_end_date_slices_do_not_fail(end_date: str, expected_len: int) -> None:
+    df = load_frozen_owid("OWID_WRL", end_date=end_date, cadence="daily_verified")
+    assert len(df) == expected_len
+    assert df.index.freq == "D"
+
+
+def test_max_abs_diff_rejects_invalid_comparisons() -> None:
+    nan = float("nan")
+    inf = float("inf")
+    # Matching NaN padding (rolling windows) is allowed.
+    assert _max_abs_diff([nan, 1.0, 2.0], [nan, 1.0, 2.5]) == 0.5
+    # A finite value against NaN or infinity is never zero leakage.
+    assert _max_abs_diff([1.0, 2.0], [1.0, nan]) == inf
+    assert _max_abs_diff([1.0, 2.0], [1.0, inf]) == inf
+    assert _max_abs_diff([1.0, inf], [1.0, -inf]) == inf
+    # Nothing finite to compare, or mismatched shapes, is an error.
+    with pytest.raises(ValueError):
+        _max_abs_diff([nan, nan], [nan, nan])
+    with pytest.raises(ValueError):
+        _max_abs_diff([], [])
+    with pytest.raises(ValueError):
+        _max_abs_diff([1.0, 2.0], [1.0])

@@ -134,6 +134,22 @@ def load_frozen_panel_raw(verify: bool = True) -> pd.DataFrame:
     return pd.read_csv(panel_path)
 
 
+def _is_daily_index(index: pd.DatetimeIndex) -> bool:
+    """Return True when ``index`` is strictly daily-spaced.
+
+    ``pd.infer_freq`` needs at least three dates and raises ``ValueError``
+    otherwise, so short slices (zero, one or two dates, for example a cutoff
+    before the series starts) are checked directly: an empty or single-date
+    index is compatible with a daily frequency, and two dates must be exactly
+    one day apart.
+    """
+    if len(index) >= 3:
+        return pd.infer_freq(index) == "D"
+    if len(index) == 2:
+        return bool(index[1] - index[0] == pd.Timedelta(days=1))
+    return True
+
+
 def load_frozen_owid(
     iso_code: str = "OWID_WRL",
     cadence: CadenceType = "weekly_2020_2026",
@@ -212,8 +228,7 @@ def load_frozen_owid(
     if end_date is not None:
         df = df.loc[df.index <= pd.Timestamp(end_date)].copy()
         if as_sird and cadence in {"daily_verified", "daily_pre_aug2023", "raw_daily_full"}:
-            inferred = pd.infer_freq(df.index)
-            if inferred == "D":
+            if _is_daily_index(df.index):
                 df.index.freq = "D"
 
     return df

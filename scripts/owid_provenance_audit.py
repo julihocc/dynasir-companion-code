@@ -390,11 +390,37 @@ def _perturb_post_cutoff(
 
 
 def _max_abs_diff(a: np.ndarray | pd.Series | pd.DataFrame, b: np.ndarray | pd.Series | pd.DataFrame) -> float:
+    """Maximum absolute difference between two aligned outputs.
+
+    Positions where both values are non-finite and identical (for example the
+    NaN padding produced by rolling windows) are treated as equal. Any other
+    mismatch in finiteness (a finite value against NaN or infinity, or
+    infinities of opposite sign) is reported as ``inf`` so that it can never
+    pass as zero leakage.
+
+    Raises
+    ------
+    ValueError
+        If the shapes differ, or if there is no position where both values
+        are finite, because then nothing was actually compared.
+    """
     arr_a = np.asarray(a, dtype=float)
     arr_b = np.asarray(b, dtype=float)
-    diff = np.abs(arr_a - arr_b)
-    valid = diff[np.isfinite(diff)]
-    return float(np.max(valid)) if valid.size else 0.0
+    if arr_a.shape != arr_b.shape:
+        raise ValueError(f"Shape mismatch in leakage comparison: {arr_a.shape} vs {arr_b.shape}")
+
+    finite_a = np.isfinite(arr_a)
+    finite_b = np.isfinite(arr_b)
+    both_finite = finite_a & finite_b
+    if not both_finite.any():
+        raise ValueError("Leakage comparison has no finite values to compare")
+
+    non_finite = ~both_finite
+    same_non_finite = (np.isnan(arr_a) & np.isnan(arr_b)) | (np.isinf(arr_a) & (arr_a == arr_b))
+    if (non_finite & ~same_non_finite).any():
+        return float("inf")
+
+    return float(np.max(np.abs(arr_a[both_finite] - arr_b[both_finite])))
 
 
 def run_stage1_leakage_audit() -> pd.DataFrame:

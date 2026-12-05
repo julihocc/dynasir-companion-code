@@ -212,7 +212,7 @@ def load_frozen_owid(
     if end_date is not None:
         df = df.loc[df.index <= pd.Timestamp(end_date)].copy()
         if as_sird and cadence in {"daily_verified", "daily_pre_aug2023", "raw_daily_full"}:
-            inferred = pd.infer_freq(df.index)
+            inferred = pd.infer_freq(df.index) if len(df.index) >= 3 else None
             if inferred == "D":
                 df.index.freq = "D"
 

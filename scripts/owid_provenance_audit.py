@@ -392,9 +392,15 @@ def _perturb_post_cutoff(
 def _max_abs_diff(a: np.ndarray | pd.Series | pd.DataFrame, b: np.ndarray | pd.Series | pd.DataFrame) -> float:
     arr_a = np.asarray(a, dtype=float)
     arr_b = np.asarray(b, dtype=float)
-    diff = np.abs(arr_a - arr_b)
-    valid = diff[np.isfinite(diff)]
-    return float(np.max(valid)) if valid.size else 0.0
+    if arr_a.shape != arr_b.shape:
+        raise ValueError("Audit inputs must have identical shapes")
+    finite = np.isfinite(arr_a) & np.isfinite(arr_b)
+    matching_nan = np.isnan(arr_a) & np.isnan(arr_b)
+    if np.any(~(finite | matching_nan)):
+        return float("inf")
+    if not finite.any():
+        raise ValueError("Audit inputs contain no finite comparisons")
+    return float(np.max(np.abs(arr_a[finite] - arr_b[finite])))
 
 
 def run_stage1_leakage_audit() -> pd.DataFrame:

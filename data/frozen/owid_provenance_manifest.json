@@ -1,0 +1,105 @@
+{
+  "column_mapping": {
+    "C": "total_cases",
+    "D": "total_deaths",
+    "N": "population",
+    "entity_filter_column": "code",
+    "new_cases_raw": "new_cases",
+    "new_deaths_raw": "new_deaths"
+  },
+  "cutoffs": {
+    "pre_aug2023_transitional_end": "2023-07-31",
+    "submitted_manuscript_end": "2026-05-17",
+    "submitted_train_stop": "2025-02-07",
+    "verified_daily_end": "2023-04-30",
+    "who_pheic_end": "2023-05-05"
+  },
+  "files": {
+    "owid_panel_raw_daily.csv": {
+      "bytes": 1334465,
+      "cadence": "daily_raw_panel",
+      "columns": [
+        "country",
+        "date",
+        "total_cases",
+        "new_cases",
+        "total_deaths",
+        "new_deaths",
+        "code",
+        "population"
+      ],
+      "description": "Pinned OWID compact.csv daily extract across OWID_WRL and 7 country slices (GBR, IND, JPN, MEX, BRA, ZAF, USA).",
+      "end_date": "2026-11-08",
+      "rows": 20029,
+      "sha256": "9832d4613931eaf4cd237d8f77978c21405052483714e5052f228a0ab3f565c9",
+      "start_date": "2020-01-01"
+    },
+    "owid_wrl_daily_pre_aug2023_2020_20230731.csv": {
+      "bytes": 58741,
+      "cadence": "D",
+      "columns": [
+        "date",
+        "C",
+        "D",
+        "N"
+      ],
+      "description": "Transitional daily OWID_WRL series through 2023-07-31 prior to the August 2023 WHO weekly reporting switch.",
+      "end_date": "2023-07-31",
+      "rows": 1305,
+      "sha256": "9b5bf91943bc05c953ee339ac3e5653d9cca3674885f170d1fbe844be5a1f098",
+      "start_date": "2020-01-04"
+    },
+    "owid_wrl_daily_verified_2020_20230430.csv": {
+      "bytes": 54509,
+      "cadence": "D",
+      "columns": [
+        "date",
+        "C",
+        "D",
+        "N"
+      ],
+      "description": "Primary verified daily OWID_WRL series before the 2023-05-05 WHO COVID-19 PHEIC termination.",
+      "end_date": "2023-04-30",
+      "rows": 1213,
+      "sha256": "5bde5ae5b56f1f1360b828a4a15315b1da3814253fb7f98cb27a2b1e2330d61f",
+      "start_date": "2020-01-04"
+    },
+    "owid_wrl_weekly_2020_2026.csv": {
+      "bytes": 16259,
+      "cadence": "W-SUN",
+      "columns": [
+        "date",
+        "C",
+        "D",
+        "N"
+      ],
+      "description": "Complete Mon-Sun ISO week cumulative OWID_WRL snapshots indexed by Sunday (W-SUN) for native weekly dynasir evaluation.",
+      "end_date": "2026-11-08",
+      "rows": 357,
+      "sha256": "c6be883f22d6c0d3db6ceee2ccc90e4e8f8252f14a5d54b6d8c56bdfbcce9705",
+      "start_date": "2020-01-12"
+    }
+  },
+  "http_headers": {
+    "Content-Length": "186654095",
+    "Date": "Sat, 05 Dec 2026 19:10:42 GMT",
+    "ETag": "\"99aa4308daeaa96149ca420a774fcf2b-23\"",
+    "Last-Modified": "Fri, 27 Nov 2026 06:41:22 GMT"
+  },
+  "legacy_url": "https://covid.ourworldindata.org/data/owid-covid-data.csv",
+  "panel_codes": [
+    "OWID_WRL",
+    "GBR",
+    "IND",
+    "JPN",
+    "MEX",
+    "BRA",
+    "ZAF",
+    "USA"
+  ],
+  "retrieved_at_utc": "2026-12-05T19:10:47Z",
+  "schema_version": "1.0",
+  "source_url": "https://catalog.ourworldindata.org/garden/covid/latest/compact/compact.csv",
+  "upstream_bytes": 186654095,
+  "upstream_sha256": "4be546959b228051ef8584eeecd3f913f22fa23a8e61d922ea920e906c876906"
+}

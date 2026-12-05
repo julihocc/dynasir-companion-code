@@ -55,3 +55,9 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Tracked frozen benchmark inputs and provenance manifest (Issue #7)
+!data/
+!data/frozen/
+!data/frozen/**
+

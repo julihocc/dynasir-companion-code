@@ -84,15 +84,75 @@ def test_usa_float64_cancellation_fix() -> None:
     assert int(usa_row["stock_neg_i"]) == stock_neg_i
     assert int(usa_row["stock_raw_bg_ge1"]) > 0
     assert int(usa_row["guarded_neg_i"]) == 0
-    assert int(usa_row["guarded_bg_ge1_raw"]) < int(usa_row["stock_raw_bg_ge1"])
-    assert int(usa_row["guarded_bg_gt1_inv"]) == 0
+    # The single switch into the frozen post-2023 period is a cohort-exit row whose
+    # removal rate is masked, so no raw beta + gamma >= 1 row remains.
+    assert int(usa_row["guarded_exit_rows"]) == 1
+    assert int(usa_row["guarded_bg_ge1_raw"]) == 0
+    assert int(usa_row["guarded_bg_ge1_inv_bycons"]) == 0
 
+    # The submitted USA daily series is frozen (I(t_stop) == 0), so it is not a forecasting slice.
+    assert "USA_sub" not in {s[0] for s in ABLATION_SLICES}
+
+
+def _synthetic_raw(cases: np.ndarray, deaths: np.ndarray, population: float = 1e6) -> pd.DataFrame:
+    idx = pd.date_range("2021-01-01", periods=len(cases), freq="D", name="date")
+    return pd.DataFrame(
+        {"C": cases, "D": deaths, "N": np.full(len(cases), population)},
+        index=idx,
+    )
+
+
+def _synthetic_freeze_series() -> pd.DataFrame:
+    n_grow, n_freeze = 80, 40
+    grow = np.cumsum(np.linspace(50.0, 400.0, n_grow))
+    cases = np.concatenate([grow, np.full(n_freeze, grow[-1])])
+    deaths = 0.01 * cases
+    return _synthetic_raw(cases, deaths)
+
+
+def test_stage1_invariants_on_synthetic_freeze() -> None:
+    """Guarded Stage 1 keeps I + R + D = C, I, R >= 0, and masks cohort-exit removal rates."""
+    raw = _synthetic_freeze_series()
+    df, z, meta = reconstruct_compartments_and_rates(raw, "raw_daily_full", "stickbreaking_log_alpha")
+
+    assert np.allclose(df["I"] + df["R"] + df["D"], df["C"], rtol=0.0, atol=1e-6 * df["C"].max())
+    assert (df["I"] >= 0.0).all()
+    assert (df["R"] >= 0.0).all()
+
+    exit_mask = (df["I"] > 0.0) & (df["I"].shift(-1) == 0.0)
+    assert int(exit_mask.sum()) >= 1
+    assert meta["exit_rows"] == float(exit_mask.iloc[:-1].sum())
+    # Removal rates on cohort-exit rows are unobserved, never saturated at the clip boundary.
+    assert z.loc[exit_mask, "rho"].isna().all()
+    assert z.loc[exit_mask, "omega"].isna().all()
+    assert (df["rho_raw"].dropna() < 1.0).all()
+
+    # Without the mask, the same row would carry rho = 1 + dC / I >= 1 by construction.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rho_unmasked = ((df["dR"] + df["dD"]) / df["I"]).where(exit_mask)
+    assert (rho_unmasked.dropna() >= 1.0 - 1e-12).all()
+
+
+def test_stage1_rates_are_causal() -> None:
+    """Rates at time t depend only on data up to t + 1 (the forward Euler step)."""
+    raw = _synthetic_freeze_series().iloc[:70]
+    _, z_full, _ = reconstruct_compartments_and_rates(raw, "raw_daily_full", "stickbreaking_log_alpha")
+    perturbed = raw.copy()
+    perturbed.iloc[60:, perturbed.columns.get_loc("C")] *= 1.5
+    _, z_pert, _ = reconstruct_compartments_and_rates(perturbed, "raw_daily_full", "stickbreaking_log_alpha")
+    # The trailing moving average (window 7) carries the perturbation to row 60 onward,
+    # so rows up to 58 (which use t + 1 <= 59) must be identical.
+    cutoff = raw.index[58]
+    pd.testing.assert_frame_equal(z_full.loc[:cutoff], z_pert.loc[:cutoff])
+
+
+def test_ablation_slices_have_positive_prevalence_and_variable_latents() -> None:
+    """Every forecasting slice starts from I(t_stop) > 0 and fits non-constant latent columns."""
     ablation_df = pd.read_csv(ABLATION_CSV_PATH)
-    ab_usa = ablation_df[ablation_df["slice_id"] == "USA_sub"].set_index("variant")
-    assert float(ab_usa.loc["stock_indep_logit", "max_forecast_bg_27"]) > 1.0
-    for stick_var in ("stickbreaking_logit_alpha", "stickbreaking_log_alpha", "stickbreaking_log_alpha_Nmix"):
-        assert float(ab_usa.loc[stick_var, "max_forecast_bg_27"]) < 1.0
-        assert float(ab_usa.loc[stick_var, "min_sim_i_27"]) >= 0.0
+    guarded = ablation_df[ablation_df["variant"] != "stock_indep_logit"]
+    assert float(guarded["min_latent_col_std"].min()) >= 1e-6
+    # Forward fill is limited to the recovery lag, so filled rows stay a small share of the window.
+    assert float((guarded["n_filled_rows"] / guarded["fit_rows"]).max()) < 0.05
 
 
 def test_simulate_sird_guarded_nonnegativity_and_conservation() -> None:
@@ -173,9 +233,9 @@ def test_ablation_outputs_parity_and_manuscript_consistency() -> None:
     assert len(audit_df) == len(PANEL_CODES) * 3 == 24
     assert int(audit_df["guarded_neg_i"].sum()) == 0
     assert int(audit_df["guarded_neg_r"].sum()) == 0
-    assert int(audit_df["guarded_bg_gt1_inv"].sum()) == 0
+    assert int(audit_df["guarded_bg_ge1_inv_bycons"].sum()) == 0
 
-    assert len(ablation_df) == len(ABLATION_SLICES) * len(VARIANTS) == 35
+    assert len(ablation_df) == len(ABLATION_SLICES) * len(VARIANTS) == 30
     stock_rows = ablation_df[ablation_df["variant"] == "stock_indep_logit"]
     assert len(stock_rows) == len(ABLATION_SLICES)
     # Relative tolerance: absolute 1e-7 is below one float64 ULP at C ~ 7.7e8 (OWID_WRL).

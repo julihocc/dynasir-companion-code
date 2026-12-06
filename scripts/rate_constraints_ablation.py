@@ -10,8 +10,15 @@ until the v1.1.0 backport (#17):
    relative zero-tolerance guard I = 0 when I_raw <= 1e-9 * max(|C|, 1),
    R_+ = max(C - D, 0) strictly on I == 0 rows) eliminating USA's float64
    cancellation artifacts without injecting artificial early-onset omega spikes.
-4. Causal rate missingness (NaN when I <= 0 or S <= 0; omega observed only when
-   beta_raw > 1e-9) and forward simulation non-negativity/conservation guards.
+   Because switching R_+ to C - D on I == 0 rows forces
+   (dR + dD) / I(t) = 1 + dC(t) / I(t) >= 1 on every row t with I(t) > 0 and
+   I(t + 1) == 0 (a reconstruction artefact, not a data property), removal
+   rates on those cohort-exit rows are treated as unobserved.
+4. Causal rate missingness (NaN when I <= 0 or S <= 0, and removal rates NaN on
+   cohort-exit rows; omega observed only when beta_raw > 1e-9), forward-fill
+   limited to the recovery lag L, rejection of near-constant VAR input columns,
+   rejection of degenerate forecast origins with I(t_stop) == 0, and forward
+   simulation non-negativity/conservation guards.
 5. Active-pool (S + I) vs total-population (N) mixing denominator and R0 / Reff
    invariance diagnostics.
 
@@ -76,6 +83,10 @@ VAR_MAX_LAG = 3
 # Stock-parity tolerance relative to forecast magnitude: C ~ 7.7e8 on OWID_WRL makes
 # one float64 ULP ~1.2e-7, so an absolute 1e-7 bound would demand bit-for-bit equality.
 PARITY_REL_TOL = 1e-10
+# Minimum standard deviation of each latent VAR input column over the fit window.
+# Near-constant columns make the residual covariance near-singular (see the
+# DynaSIR 1.0.0 near-constant-column issue), so such fits are rejected.
+MIN_LATENT_COL_STD = 1e-6
 
 ABLATION_SLICES: list[tuple[str, str, str, str | None, str]] = [
     ("WRL_sub", "OWID_WRL", "raw_daily_full", SUBMITTED_END_DATE, r"\texttt{OWID\_WRL} (sub.\ daily)"),
@@ -83,7 +94,6 @@ ABLATION_SLICES: list[tuple[str, str, str, str | None, str]] = [
     ("WRL_wk", "OWID_WRL", "weekly_2020_2026", SUBMITTED_END_DATE, r"\texttt{OWID\_WRL} (weekly)"),
     ("GBR_ver", "GBR", "daily_verified", None, r"\texttt{GBR} (ver.\ daily)"),
     ("USA_ver", "USA", "daily_verified", None, r"\texttt{USA} (ver.\ daily)"),
-    ("USA_sub", "USA", "raw_daily_full", SUBMITTED_END_DATE, r"\texttt{USA} (sub.\ daily)"),
     ("BRA_wk", "BRA", "weekly_2020_2026", SUBMITTED_END_DATE, r"\texttt{BRA} (weekly)"),
 ]
 
@@ -147,7 +157,11 @@ def stick_breaking_inverse(
     z_omega: np.ndarray | pd.Series | float,
     eps: float = EPS,
 ) -> tuple[np.ndarray | float, np.ndarray | float]:
-    """Map unconstrained (z_rho, z_omega) back to beta > 0, gamma > 0 with beta+gamma <= 1-eps < 1."""
+    """Map unconstrained (z_rho, z_omega) back to beta > 0, gamma > 0 with beta + gamma < 1.
+
+    beta + gamma = rho * (1 - omega) + rho * omega equals rho <= 1 - eps up to one
+    float64 ulp of rounding (at most 0.9999999999000001), and is always < 1.
+    """
     scalar = np.isscalar(z_rho) and np.isscalar(z_omega)
     rho = bounded_inv_logit(z_rho, eps=eps)
     omega = bounded_inv_logit(z_omega, eps=eps)
@@ -291,10 +305,16 @@ def reconstruct_compartments_and_rates(
         return df, z, meta
 
     valid_i = (df["I"] > 0.0) & (df["S"] > 0.0) & (denom > 0.0)
+    # Cohort-exit rows: I(t) > 0 and I(t + 1) == 0. The guarded reconstruction sets
+    # R_+(t + 1) = C(t + 1) - D(t + 1) there, so dR + dD = dC + I(t) and the raw
+    # removal fraction equals 1 + dC / I(t) >= 1 by construction. Treat removal
+    # rates on these rows as unobserved instead of feeding a saturated value.
+    exit_row = (df["I"] > 0.0) & (df["I"].shift(-1) == 0.0)
+    valid_rem = (df["I"] > 0.0) & ~exit_row
     with np.errstate(divide="ignore", invalid="ignore"):
         a_raw = ((denom * df["dC"]) / (df["S"] * df["I"])).where(valid_i)
-        b_raw = (df["dR"] / df["I"]).where(df["I"] > 0.0)
-        g_raw = (df["dD"] / df["I"]).where(df["I"] > 0.0)
+        b_raw = (df["dR"] / df["I"]).where(valid_rem)
+        g_raw = (df["dD"] / df["I"]).where(valid_rem)
 
     a_clean = a_raw.replace([np.inf, -np.inf], np.nan)
     b_clean = b_raw.replace([np.inf, -np.inf], np.nan)
@@ -313,9 +333,9 @@ def reconstruct_compartments_and_rates(
     else:
         b_pos = b_clean.clip(lower=0.0)
         g_pos = g_clean.clip(lower=0.0)
-        rho_raw = (b_pos + g_pos).where(df["I"] > 0.0)
-        obs_omega_mask = (df["I"] > 0.0) & (b_clean > BETA_OBS_TOL) & ((b_pos + g_pos) > 0.0)
-        omega_unobs = int(((df["I"] > 0.0) & ~obs_omega_mask).iloc[:-1].sum())
+        rho_raw = (b_pos + g_pos).where(valid_rem)
+        obs_omega_mask = valid_rem & (b_clean > BETA_OBS_TOL) & ((b_pos + g_pos) > 0.0)
+        omega_unobs = int((valid_rem & ~obs_omega_mask).iloc[:-1].sum())
         with np.errstate(divide="ignore", invalid="ignore"):
             omega_raw = (g_pos / (b_pos + g_pos)).where(obs_omega_mask)
         z_rho = bounded_logit(rho_raw)
@@ -339,10 +359,13 @@ def reconstruct_compartments_and_rates(
                 index=df.index,
             )
 
+    with np.errstate(divide="ignore", invalid="ignore"):
+        df["rho_raw"] = (b_clean.clip(lower=0.0) + g_clean.clip(lower=0.0)).where(valid_rem)
     meta = {
         "window": float(win),
         "lag": float(lag),
         "omega_unobs": float(omega_unobs),
+        "exit_rows": float(exit_row.iloc[:-1].sum()),
         "freq": freq,
     }
     return df, z, meta
@@ -390,11 +413,8 @@ def audit_panel_edge_cases() -> pd.DataFrame:
             b_guard, g_guard = stick_breaking_inverse(z_guard["rho"], z_guard["omega"])
             valid_g = np.isfinite(b_guard) & np.isfinite(g_guard)
 
-            # Raw guarded removal rate prior to logit clipping
-            with np.errstate(divide="ignore", invalid="ignore"):
-                b_pos_raw = ((df_guard["dR"] / df_guard["I"]).where(df_guard["I"] > 0.0)).clip(lower=0.0)
-                g_pos_raw = ((df_guard["dD"] / df_guard["I"]).where(df_guard["I"] > 0.0)).clip(lower=0.0)
-            rho_raw_hist = (b_pos_raw + g_pos_raw).iloc[:-1]
+            # Raw guarded removal rate prior to logit clipping (cohort-exit rows masked)
+            rho_raw_hist = df_guard["rho_raw"].iloc[:-1]
 
             # Active-pool vs total-population mixing diagnostics on positive prevalence rows
             mask_active = (df_guard["I"] > 0.0) & (df_guard["S"] > 0.0)
@@ -421,8 +441,11 @@ def audit_panel_edge_cases() -> pd.DataFrame:
                     "stock_dc_bg_ge1": int((stock_bg_dc >= 1.0).sum()),
                     "guarded_neg_r": int((df_guard["R"] < 0.0).sum()),
                     "guarded_neg_i": int((df_guard["I"] < 0.0).sum()),
+                    "guarded_exit_rows": int(meta["exit_rows"]),
                     "guarded_bg_ge1_raw": int((rho_raw_hist >= 1.0).sum()),
-                    "guarded_bg_gt1_inv": int(((b_guard[valid_g] + g_guard[valid_g]) >= 1.0).sum()),
+                    "guarded_raw_max_bg": float(rho_raw_hist.max()),
+                    # By construction of the clipped inverse logit; a sanity check, not evidence.
+                    "guarded_bg_ge1_inv_bycons": int(((b_guard[valid_g] + g_guard[valid_g]) >= 1.0).sum()),
                     "guarded_max_bg_inv": float(np.nanmax(b_guard[valid_g] + g_guard[valid_g])),
                     "guarded_max_rho_inv": float(np.nanmax(rho_inv)),
                     "guarded_omega_unobs": int(meta["omega_unobs"]),
@@ -470,11 +493,29 @@ def run_ablation_benchmark() -> pd.DataFrame:
             lag = int(meta["lag"])
             warmup_end = raw_train.index[lag - 1]
 
+            row0 = df_tr.loc[t_stop_ts]
+            if not float(row0["I"]) > 0.0:
+                raise RuntimeError(
+                    f"Degenerate forecast origin on {slice_id}/{variant_id}: I(t_stop) = {row0['I']}; "
+                    "every variant would forecast flat C and D."
+                )
+
             if variant_id == "stock_indep_logit":
+                # Parity-locked to stock dynasir (unlimited forward fill).
                 z_filled = z_raw.ffill().fillna(0.0)
                 fit_df = z_filled.loc[z_filled.index > warmup_end].iloc[:-1]
+                n_filled = int(z_raw.loc[fit_df.index].isna().any(axis=1).sum())
             else:
-                fit_df = z_raw.loc[z_raw.index > warmup_end].iloc[:-1].ffill().dropna()
+                window_raw = z_raw.loc[z_raw.index > warmup_end].iloc[:-1]
+                fit_df = window_raw.ffill(limit=lag).dropna()
+                n_filled = int(window_raw.loc[fit_df.index].isna().any(axis=1).sum())
+            col_std = fit_df.std(axis=0)
+            min_col_std = float(col_std.min())
+            if variant_id != "stock_indep_logit" and min_col_std < MIN_LATENT_COL_STD:
+                raise RuntimeError(
+                    f"Near-constant VAR input column on {slice_id}/{variant_id}: {col_std.idxmin()} std={min_col_std}"
+                )
+            gap_steps = int((np.diff(fit_df.index.asi8) > np.diff(df_tr.index.asi8).min()).sum())
 
             # Fit-window conditioning diagnostics: forward-filled stretches and logit/log
             # clipping (|z| ~ 23) feed constant columns into the VAR, which pushes the
@@ -510,7 +551,6 @@ def run_ablation_benchmark() -> pd.DataFrame:
                 for lvl, arr in zip(FORECASTING_LEVELS, (lo_arr, pt_arr, hi_arr))
             }
 
-            row0 = df_tr.loc[t_stop_ts]
             mixing_mode = "total_pop" if variant_id == "stickbreaking_log_alpha_Nmix" else "active_pool"
             guard = variant_id != "stock_indep_logit"
 
@@ -589,6 +629,9 @@ def run_ablation_benchmark() -> pd.DataFrame:
                     "test_start": test_ref.index[0].strftime("%Y-%m-%d"),
                     "test_end": test_ref.index[-1].strftime("%Y-%m-%d"),
                     "selected_var_lag": selected_lag,
+                    "n_filled_rows": n_filled,
+                    "n_gap_steps": gap_steps,
+                    "min_latent_col_std": min_col_std,
                     "parity_diff_vs_stock": parity_diff,
                     "parity_rel_diff_vs_stock": parity_rel_diff,
                     "fit_rows": int(len(fit_df)),
@@ -631,13 +674,16 @@ def _format_audit_si_rows(audit_df: pd.DataFrame) -> str:
         iso = str(row["iso_code"]).replace("_", r"\_")
         cad = CADENCE_LABELS[str(row["cadence"])]
         stock_ir = f"{int(row['stock_neg_i'])} / {int(row['stock_neg_r'])}"
-        guard_bg = f"{int(row['guarded_bg_ge1_raw'])} / {int(row['guarded_bg_gt1_inv'])}"
+        guard_ir = f"{int(row['guarded_neg_i'])} / {int(row['guarded_neg_r'])}"
+        guard_bg = f"{int(row['guarded_exit_rows'])} / {int(row['guarded_bg_ge1_raw'])}"
         raw_max_bg = f"{float(row['stock_raw_max_bg']):.4f}" if np.isfinite(row["stock_raw_max_bg"]) else "inf"
-        guard_max = _fmt_bg_val(float(row["guarded_max_bg_inv"]))
+        guard_max = (
+            _fmt_bg_val(float(row["guarded_raw_max_bg"])) if np.isfinite(row["guarded_raw_max_bg"]) else "--"
+        )
         lines.append(
             f"\\texttt{{{iso}}} & {cad} & {stock_ir} & "
             f"{int(row['stock_raw_bg_ge1']):,} & {raw_max_bg} & {int(row['stock_dc_bg_ge1']):,} & "
-            f"{int(row['guarded_neg_i'])} / {int(row['guarded_neg_r'])} & {guard_bg} & {guard_max} & "
+            f"{guard_ir} & {guard_bg} & {guard_max} & "
             f"{float(row['min_s_over_s_plus_i']):.4f} & {float(row['max_n_over_s']):.2f} \\\\"
         )
     return "\n".join(lines)
@@ -693,7 +739,13 @@ def render_rate_constraints_latex(audit_df: pd.DataFrame, ablation_df: pd.DataFr
         f"\\newcommand{{\\EdgeUsaSubStockDcBgGeOne}}{{{int(usa_sub_a['stock_dc_bg_ge1']):,}}}",
         f"\\newcommand{{\\EdgeUsaSubGuardedNegI}}{{{int(usa_sub_a['guarded_neg_i'])}}}",
         f"\\newcommand{{\\EdgeUsaSubGuardedBgGeOne}}{{{int(usa_sub_a['guarded_bg_ge1_raw'])}}}",
-        f"\\newcommand{{\\EdgeUsaSubGuardedBgGtOne}}{{{int(usa_sub_a['guarded_bg_gt1_inv'])}}}",
+        f"\\newcommand{{\\EdgeUsaSubGuardedExitRows}}{{{int(usa_sub_a['guarded_exit_rows'])}}}",
+        f"\\newcommand{{\\EdgeAllGuardedNegI}}{{{int(audit_df['guarded_neg_i'].sum())}}}",
+        f"\\newcommand{{\\EdgeAllGuardedNegR}}{{{int(audit_df['guarded_neg_r'].sum())}}}",
+        f"\\newcommand{{\\EdgeAllGuardedRawBgGeOne}}{{{int(audit_df['guarded_bg_ge1_raw'].sum())}}}",
+        f"\\newcommand{{\\EdgeAllGuardedExitRows}}{{{int(audit_df['guarded_exit_rows'].sum())}}}",
+        f"\\newcommand{{\\EdgeAllStockRawBgGeOne}}{{{int(audit_df['stock_raw_bg_ge1'].sum()):,}}}",
+        f"\\newcommand{{\\EdgeAllStockNegI}}{{{int(audit_df['stock_neg_i'].sum())}}}",
         f"\\newcommand{{\\EdgeUsaWkStockNegI}}{{{int(usa_wk_a['stock_neg_i'])}}}",
         f"\\newcommand{{\\EdgeUsaWkStockRawBgGeOne}}{{{int(usa_wk_a['stock_raw_bg_ge1'])}}}",
         f"\\newcommand{{\\EdgeBraWkRawBgGeOne}}{{{int(bra_wk_a['stock_raw_bg_ge1'])}}}",
@@ -706,8 +758,6 @@ def render_rate_constraints_latex(audit_df: pd.DataFrame, ablation_df: pd.DataFr
         f"\\newcommand{{\\EdgeWrlMaxIOverSIPct}}{{{float(wrl_sub_a['max_i_over_s_plus_i_pct']):.2f}}}",
         f"\\newcommand{{\\EdgeUsaMaxIOverSIPct}}{{{float(usa_sub_a['max_i_over_s_plus_i_pct']):.2f}}}",
         f"\\newcommand{{\\EdgeGbrMaxIOverSIPct}}{{{float(gbr_sub_a['max_i_over_s_plus_i_pct']):.2f}}}",
-        f"\\newcommand{{\\EdgeUsaSubStockMaxFTwentySeven}}{{{ab_macro('USA_sub', 'stock_indep_logit', 'max_forecast_bg_27', '.4f')}}}",
-        f"\\newcommand{{\\EdgeUsaSubGuardMaxFTwentySeven}}{{{ab_macro('USA_sub', 'guarded_indep_logit', 'max_forecast_bg_27', '.4f')}}}",
         f"\\newcommand{{\\EdgeBraWkStockMaxFTwentySeven}}{{{ab_macro('BRA_wk', 'stock_indep_logit', 'max_forecast_bg_27', '.4f')}}}",
         f"\\newcommand{{\\EdgeBraWkGuardMaxFTwentySeven}}{{{ab_macro('BRA_wk', 'guarded_indep_logit', 'max_forecast_bg_27', '.4f')}}}",
         f"\\newcommand{{\\EdgeBraWkStockMinI}}{{{float(ab_idx.loc[('BRA_wk', 'stock_indep_logit'), 'min_sim_i_27']):,.1f}}}",
@@ -788,10 +838,10 @@ def plot_rate_constraints_diagnostics(
         ("USA", "weekly_2020_2026"),
         ("USA", "raw_daily_full"),
     ]
-    flagged_idx = flagged.set_index(["iso_code", "cadence"])
-    # Keep the curated order, skipping series that no longer have flagged rows.
-    present = [key for key in keep_order if key in flagged_idx.index]
-    sub_flag = flagged_idx.loc[present].reset_index()
+    flag_idx = flagged.set_index(["iso_code", "cadence"])
+    # Representative flagged series only; Supplementary Table S9(a) lists all 24 series.
+    ordered = [k for k in keep_order if k in flag_idx.index]
+    sub_flag = flag_idx.loc[ordered].reset_index()
     bar_max = float(sub_flag[["stock_neg_r", "stock_neg_i", "stock_raw_bg_ge1"]].to_numpy().max()) if len(sub_flag) else 1.0
     x_a = np.arange(len(sub_flag))
     w = 0.27
@@ -801,7 +851,7 @@ def plot_rate_constraints_diagnostics(
     for idx_i, (_, row) in enumerate(sub_flag.iterrows()):
         top = max(row["stock_neg_r"], row["stock_neg_i"], row["stock_raw_bg_ge1"])
         g_cnt = int(row["guarded_bg_ge1_raw"])
-        ax_a.text(idx_i, top + 0.025 * max(bar_max, 1.0), f"G:{int(row['guarded_neg_i'])}/{g_cnt}", ha="center", fontsize=8, color="#047857", fontweight="bold")
+        ax_a.text(idx_i, top + 0.025 * max(bar_max, 1.0), f"G:{int(row['guarded_neg_i'])}/{g_cnt}\nexit:{int(row['guarded_exit_rows'])}", ha="center", fontsize=8, color="#047857", fontweight="bold")
     ax_a.set_xticks(x_a)
     ax_a.set_xticklabels(sub_flag["lbl"], fontsize=9)
     ax_a.set_ylim(0, max(bar_max, 1.0) * 1.14)
@@ -810,10 +860,11 @@ def plot_rate_constraints_diagnostics(
     ax_a.legend(loc="upper left", fontsize=8.5)
     ax_a.grid(True, axis="y", alpha=0.3)
 
-    # Panel (b): Max 27-scenario beta+gamma across all 7 slices
+    # Panel (b): Max 27-scenario beta+gamma across all ablation slices
     ax_b = axes[0, 1]
     slice_ids = [s[0] for s in ABLATION_SLICES]
-    slice_short = ["WRL\n(sub)", "WRL\n(ver)", "WRL\n(wk)", "GBR\n(ver)", "USA\n(ver)", "USA\n(sub)", "BRA\n(wk)"]
+    short_map = {"sub": "sub", "ver": "ver", "wk": "wk"}
+    slice_short = [f"{sid.split('_')[0]}\n({short_map[sid.split('_')[1]]})" for sid in slice_ids]
     var_plot = [
         ("stock_indep_logit", "Stock indep. logit", "#64748B"),
         ("guarded_indep_logit", "Guarded indep. logit", "#F59E0B"),
@@ -857,8 +908,8 @@ def plot_rate_constraints_diagnostics(
 
     # Panel (d): Incident forecast sMAPE comparison across active forecasting slices
     ax_d = axes[1, 1]
-    active_slices = ["WRL_sub", "WRL_ver", "WRL_wk", "GBR_ver", "USA_ver"]
-    active_labels = ["WRL (sub)", "WRL (ver)", "WRL (wk)", "GBR (ver)", "USA (ver)"]
+    active_slices = [s[0] for s in ABLATION_SLICES]
+    active_labels = [f"{sid.split('_')[0]} ({sid.split('_')[1]})" for sid in active_slices]
     smape_c = ablation_df.pivot(index="slice_id", columns="variant", values="smape_inc_cases").loc[active_slices]
     smape_d = ablation_df.pivot(index="slice_id", columns="variant", values="smape_inc_deaths").loc[active_slices]
     x_d = np.arange(len(active_slices))
@@ -873,7 +924,7 @@ def plot_rate_constraints_diagnostics(
         ax_d.bar(x_d + (j - 1) * wd, mean_smape, width=wd, color=col, label=lbl)
     ax_d.set_xticks(x_d)
     ax_d.set_xticklabels(active_labels, fontsize=9)
-    ax_d.set_ylim(0, 145)
+    ax_d.set_ylim(0, 175)
     ax_d.set_ylabel("Mean incident sMAPE Cases/Deaths (%)", fontsize=10.5)
     ax_d.set_title(r"(d) Forecasting sMAPE: $\log\alpha$ & Active-Pool vs. $N$-Mix Ablation", fontsize=11.5, fontweight="bold")
     ax_d.legend(loc="upper left", fontsize=8.5)

@@ -65,14 +65,18 @@ def fig_compartments(full: pd.DataFrame, n_fit: int) -> None:
     forecast_start = dates[n_fit]
 
     panels = [
-        ("S", "Susceptible Population (S)", "#00B3B3"),
-        ("I", "Infected Population (I)", "#FF6B6B"),
-        ("R", "Recovered Population (R)", "#7ED321"),
-        ("D", "Deceased Population (D)", "#2D3748"),
+        ("S", r"Derived Susceptible $\hat{S}(t) = N(t) - C(t)$", "#00B3B3"),
+        ("I", r"Delay-Reconstructed Infected $\hat{I}(t)$ ($L=14$d proxy)", "#FF6B6B"),
+        ("R", r"Delay-Reconstructed Recovered $\hat{R}(t)$ ($L=14$d proxy)", "#7ED321"),
+        ("D", r"Observed Deceased $D(t)$ (7-day smoothed)", "#2D3748"),
     ]
 
     fig, axes = plt.subplots(2, 2, figsize=(15, 10))
-    fig.suptitle("SIRD Model Compartments Over Time", fontsize=16, fontweight="bold")
+    fig.suptitle(
+        "SIRD Compartments Over Time (Observed vs. Delay-Reconstructed Proxies, L=14d)",
+        fontsize=15,
+        fontweight="bold",
+    )
 
     for idx, (col, title, color) in enumerate(panels):
         ax = axes[idx // 2, idx % 2]
@@ -85,7 +89,7 @@ def fig_compartments(full: pd.DataFrame, n_fit: int) -> None:
             alpha=0.5,
             label="Forecast Start",
         )
-        ax.set_title(title, fontsize=14, fontweight="bold")
+        ax.set_title(title, fontsize=13, fontweight="bold")
         ax.set_ylabel("Population Count", fontsize=12)
         ax.set_xlabel("Date", fontsize=12)
         ax.grid(True, alpha=0.3)
@@ -269,8 +273,9 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
             "dynasir_ens_mean_inc_cases",
             "#E53E3E",
             "#9B2C2C",
-            "New Confirmed Cases",
+            "New Confirmed Cases - 12-Step Forecast",
             "New cases (count / day)",
+            "Observed (7-day smoothed)",
         ),
         (
             "inc_deaths",
@@ -279,8 +284,9 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
             "dynasir_ens_mean_inc_deaths",
             "#2D3748",
             "#4A5568",
-            "New Deaths",
+            "New Deaths - 12-Step Forecast",
             "New deaths (count / day)",
+            "Observed (7-day smoothed)",
         ),
         (
             "cum_active_I",
@@ -289,20 +295,21 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
             "dynasir_ens_mean_active_I",
             "#D69E2E",
             "#975A16",
-            "Active Infected",
-            "Active infected (count)",
+            r"Reconstructed Active Infected $\hat{I}(t)$ ($L=14$d proxy)",
+            r"Reconstructed $\hat{I}(t)$ (count)",
+            "Reconstructed Proxy (7-day smoothed, L=14d)",
         ),
     ]
 
     fig, axes = plt.subplots(1, 3, figsize=(24, 8))
     fig.suptitle(
-        "COVID-19 12-Step Held-Out Forecast vs. Observed Data (8-19 February 2025)",
-        fontsize=20,
+        "COVID-19 12-Step Held-Out Forecast vs. Observed Incidence and Reconstructed Prevalence (8-19 Feb 2025)",
+        fontsize=18,
         fontweight="bold",
         y=0.98,
     )
 
-    for idx, (prefix, obs_col, central_col, mean_col, color, mean_color, title, ylabel) in enumerate(
+    for idx, (prefix, obs_col, central_col, mean_col, color, mean_color, title, ylabel, obs_label) in enumerate(
         panels
     ):
         ax = axes[idx]
@@ -351,11 +358,11 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
             markersize=5,
             markerfacecolor="white",
             markeredgecolor="#1A202C",
-            label="Observed (7-day smoothed)",
+            label=obs_label,
             zorder=5,
         )
 
-        ax.set_title(f"{title} - 12-Step Forecast", fontsize=15, fontweight="bold")
+        ax.set_title(title, fontsize=14, fontweight="bold")
         ax.set_ylabel(ylabel, fontsize=13, fontweight="bold")
         ax.set_xlabel("Date", fontsize=13, fontweight="bold")
         ax.grid(True, alpha=0.3)

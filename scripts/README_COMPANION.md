@@ -94,12 +94,12 @@ python companion_analysis.py
   - `03_compartments.png`
   - `04_parameter_drift.png`
 
-### 3. `sensitivity_diagnostics.py`
+### 3. `sensitivity_diagnostics.py` (Exploratory Single-Origin Diagnostic)
 
-**Purpose**: Quantify robustness of the hybrid pipeline to preprocessing and model-order choices.
+**Purpose**: Quantify exploratory sensitivity of the hybrid pipeline on the single `8--19 February 2025` split (`R3.3`) across smoothing window sizes and VAR maximum lag values (not used for hyperparameter selection).
 
 **What it does**:
-- Runs a grid over Savitzky-Golay window sizes and VAR maximum lag values
+- Runs a post-hoc exploratory grid over Savitzky-Golay / trailing window sizes and VAR maximum lag values on the 80/20 split (`t_stop = 2025-02-07`)
 - Computes MAE, RMSE, and MAPE for confirmed cases and deaths
 - Writes summary CSV tables for manuscript reporting
 - Produces publication-ready diagnostics:
@@ -121,6 +121,30 @@ python sensitivity_diagnostics.py
   - `sensitivity_window_heatmap_mape_cases.png`
   - `sensitivity_lag_tradeoff.png`
   - `residual_acf_pacf_cases.png`
+
+### 4. `rolling_origin_benchmark.py`
+
+**Purpose**: Run leak-free expanding-window rolling-origin evaluation across the full held-out spans of both clean frozen `OWID_WRL` cadences (`daily_verified` through `2023-04-30`, `h = 1..14` days; `weekly_2020_2026` through `2026-05-17`, `h = 1..4` weeks) with chronological 60/20/20 splits (`R2.3`, `R3.3`).
+
+**What it does**:
+- Verifies strict `<= t_0` causality and parity with stock `dynasir` on both cadences
+- Runs target-neutral pre-test validation hyperparameter selection (`window`, `max_lag`) on raw validation incidence (`33` daily validation origins, `63` weekly validation origins)
+- Evaluates `stickbreaking_log_alpha` and stock `dynasir` (default + validation-tuned) against ARIMA Incidence, Static SIRD, Naive Persistence, and Linear Trend across `33` daily and `63` weekly held-out test origins on both smoothed and raw OWID incident targets
+- Computes horizon-by-horizon errors and paired statistical tests (two-sided Wilcoxon signed-rank, Bartlett-HAC modified Diebold-Mariano, and moving-block bootstrap 95% CIs)
+
+**Usage**:
+```bash
+python rolling_origin_benchmark.py
+```
+
+**Output**:
+- `paper/companion_figures/rolling_origin/rolling_origin_validation_grid.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_per_origin.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_summary.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_by_horizon.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_paired_tests.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_evaluation.png`
+- `paper/generated/rolling_origin_metrics.tex`
 
 ## Requirements
 

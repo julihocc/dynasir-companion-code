@@ -67,11 +67,15 @@ FIG_PATH = SENS_DIR / "rate_constraints_diagnostics.png"
 LATEX_PATH = REPO_ROOT / "paper" / "generated" / "rate_constraints_metrics.tex"
 
 EPS = 1e-10
+CLIP_Z_ABS = 0.999 * abs(math.log(EPS / (1.0 - EPS)))
 I_ZERO_REL_TOL = 1e-9
 BETA_OBS_TOL = 1e-9
 SPLIT_RATIO = 0.8
 EVAL_STEPS = 12
 VAR_MAX_LAG = 3
+# Stock-parity tolerance relative to forecast magnitude: C ~ 7.7e8 on OWID_WRL makes
+# one float64 ULP ~1.2e-7, so an absolute 1e-7 bound would demand bit-for-bit equality.
+PARITY_REL_TOL = 1e-10
 
 ABLATION_SLICES: list[tuple[str, str, str, str | None, str]] = [
     ("WRL_sub", "OWID_WRL", "raw_daily_full", SUBMITTED_END_DATE, r"\texttt{OWID\_WRL} (sub.\ daily)"),
@@ -472,9 +476,30 @@ def run_ablation_benchmark() -> pd.DataFrame:
             else:
                 fit_df = z_raw.loc[z_raw.index > warmup_end].iloc[:-1].ffill().dropna()
 
+            # Fit-window conditioning diagnostics: forward-filled stretches and logit/log
+            # clipping (|z| ~ 23) feed constant columns into the VAR, which pushes the
+            # residual covariance toward singularity and makes results platform-sensitive.
+            z_window = z_raw.loc[fit_df.index]
+            fit_filled_frac = float(z_window.isna().any(axis=1).mean())
+            fit_clipped_frac = float((fit_df.abs() >= CLIP_Z_ABS).any(axis=1).mean())
+            fit_min_col_std = float(fit_df.std(ddof=1).min())
+            if not np.isfinite(fit_min_col_std) or fit_min_col_std <= 0.0:
+                raise RuntimeError(
+                    f"Constant VAR input column on {slice_id}/{variant_id}: "
+                    f"std={fit_df.std(ddof=1).to_dict()}"
+                )
+
             vf = VARForecaster(fit_df)
             vf.create_model()
-            vf.fit(max_lag=VAR_MAX_LAG, ic="aic")
+            try:
+                vf.fit(max_lag=VAR_MAX_LAG, ic="aic")
+            except np.linalg.LinAlgError as exc:
+                raise RuntimeError(
+                    f"VAR fit failed on {slice_id}/{variant_id} "
+                    f"(filled={fit_filled_frac:.3f}, clipped={fit_clipped_frac:.3f}): {exc}"
+                ) from exc
+            resid_cov = np.asarray(vf.fitted_model.sigma_u, dtype=float)
+            fit_resid_cov_cond = float(np.linalg.cond(resid_cov))
             selected_lag = int(getattr(vf.fitted_model, "k_ar", 0))
 
             f_idx = make_forecast_index(df_tr.index, steps=EVAL_STEPS, frequency=freq)
@@ -505,11 +530,17 @@ def run_ablation_benchmark() -> pd.DataFrame:
             c_pt = i_pt + r_pt + d_pt
 
             parity_diff = np.nan
+            parity_rel_diff = np.nan
             if variant_id == "stock_indep_logit":
                 parity_diff = max(float(np.max(np.abs(c_pt - ref_c))), float(np.max(np.abs(d_pt - ref_d))))
-                if parity_diff >= 1e-7:
+                parity_rel_diff = max(
+                    float(np.max(np.abs(c_pt - ref_c) / np.maximum(np.abs(ref_c), 1.0))),
+                    float(np.max(np.abs(d_pt - ref_d) / np.maximum(np.abs(ref_d), 1.0))),
+                )
+                if parity_rel_diff > PARITY_REL_TOL:
                     raise RuntimeError(
-                        f"stock_indep_logit diverged from stock Model on {slice_id}: {parity_diff}"
+                        f"stock_indep_logit diverged from stock Model on {slice_id}: "
+                        f"rel={parity_rel_diff:.3e}, abs={parity_diff:.3e}"
                     )
 
             max_bg_27 = 0.0
@@ -559,6 +590,12 @@ def run_ablation_benchmark() -> pd.DataFrame:
                     "test_end": test_ref.index[-1].strftime("%Y-%m-%d"),
                     "selected_var_lag": selected_lag,
                     "parity_diff_vs_stock": parity_diff,
+                    "parity_rel_diff_vs_stock": parity_rel_diff,
+                    "fit_rows": int(len(fit_df)),
+                    "fit_filled_frac": fit_filled_frac,
+                    "fit_clipped_frac": fit_clipped_frac,
+                    "fit_min_col_std": fit_min_col_std,
+                    "fit_resid_cov_cond": fit_resid_cov_cond,
                     "max_forecast_bg_27": max_bg_27,
                     "min_sim_i_27": min_sim_i_27,
                     "max_mass_err_27": max_mass_err_27,
@@ -600,7 +637,7 @@ def _format_audit_si_rows(audit_df: pd.DataFrame) -> str:
         lines.append(
             f"\\texttt{{{iso}}} & {cad} & {stock_ir} & "
             f"{int(row['stock_raw_bg_ge1']):,} & {raw_max_bg} & {int(row['stock_dc_bg_ge1']):,} & "
-            f"0 / 0 & {guard_bg} & {guard_max} & "
+            f"{int(row['guarded_neg_i'])} / {int(row['guarded_neg_r'])} & {guard_bg} & {guard_max} & "
             f"{float(row['min_s_over_s_plus_i']):.4f} & {float(row['max_n_over_s']):.2f} \\\\"
         )
     return "\n".join(lines)
@@ -751,7 +788,11 @@ def plot_rate_constraints_diagnostics(
         ("USA", "weekly_2020_2026"),
         ("USA", "raw_daily_full"),
     ]
-    sub_flag = flagged.set_index(["iso_code", "cadence"]).loc[keep_order].reset_index()
+    flagged_idx = flagged.set_index(["iso_code", "cadence"])
+    # Keep the curated order, skipping series that no longer have flagged rows.
+    present = [key for key in keep_order if key in flagged_idx.index]
+    sub_flag = flagged_idx.loc[present].reset_index()
+    bar_max = float(sub_flag[["stock_neg_r", "stock_neg_i", "stock_raw_bg_ge1"]].to_numpy().max()) if len(sub_flag) else 1.0
     x_a = np.arange(len(sub_flag))
     w = 0.27
     ax_a.bar(x_a - w, sub_flag["stock_neg_r"], width=w, color="#64748B", label=r"Stock $\hat{R}<0$ rows")
@@ -760,10 +801,10 @@ def plot_rate_constraints_diagnostics(
     for idx_i, (_, row) in enumerate(sub_flag.iterrows()):
         top = max(row["stock_neg_r"], row["stock_neg_i"], row["stock_raw_bg_ge1"])
         g_cnt = int(row["guarded_bg_ge1_raw"])
-        ax_a.text(idx_i, top + 14, f"G:{int(row['guarded_neg_i'])}/{g_cnt}", ha="center", fontsize=8, color="#047857", fontweight="bold")
+        ax_a.text(idx_i, top + 0.025 * max(bar_max, 1.0), f"G:{int(row['guarded_neg_i'])}/{g_cnt}", ha="center", fontsize=8, color="#047857", fontweight="bold")
     ax_a.set_xticks(x_a)
     ax_a.set_xticklabels(sub_flag["lbl"], fontsize=9)
-    ax_a.set_ylim(0, max(sub_flag["stock_raw_bg_ge1"].max(), 560) * 1.14)
+    ax_a.set_ylim(0, max(bar_max, 1.0) * 1.14)
     ax_a.set_ylabel("Row count", fontsize=10.5)
     ax_a.set_title(r"(a) Stage 1 Edge Cases (Stock vs. Guarded G: $I<0$ / $\beta+\gamma\geq 1$)", fontsize=11.5, fontweight="bold")
     ax_a.legend(loc="upper left", fontsize=8.5)
@@ -847,16 +888,18 @@ def main() -> None:
     SENS_DIR.mkdir(parents=True, exist_ok=True)
     LATEX_PATH.parent.mkdir(parents=True, exist_ok=True)
 
+    # Compute and render everything before touching any output, so a failure in a later
+    # stage (ablation guards, LaTeX, figure) never leaves outputs from mixed runs on disk.
     audit_df = audit_panel_edge_cases()
-    audit_df.to_csv(AUDIT_CSV_PATH, index=False)
-
     ablation_df = run_ablation_benchmark()
-    ablation_df.to_csv(ABLATION_CSV_PATH, index=False)
-
     latex_tex = render_rate_constraints_latex(audit_df, ablation_df)
-    LATEX_PATH.write_text(latex_tex, encoding="utf-8")
+    tmp_fig = FIG_PATH.with_name(FIG_PATH.stem + ".tmp" + FIG_PATH.suffix)
+    plot_rate_constraints_diagnostics(audit_df, ablation_df, tmp_fig)
 
-    plot_rate_constraints_diagnostics(audit_df, ablation_df, FIG_PATH)
+    audit_df.to_csv(AUDIT_CSV_PATH, index=False)
+    ablation_df.to_csv(ABLATION_CSV_PATH, index=False)
+    LATEX_PATH.write_text(latex_tex, encoding="utf-8")
+    tmp_fig.replace(FIG_PATH)
 
     print(f"[OK] Saved {AUDIT_CSV_PATH} ({len(audit_df)} rows)")
     print(f"[OK] Saved {ABLATION_CSV_PATH} ({len(ablation_df)} rows)")

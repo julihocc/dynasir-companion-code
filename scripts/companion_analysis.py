@@ -19,10 +19,17 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
+import sys
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from frozen_owid_loader import SUBMITTED_END_DATE, load_frozen_owid  # noqa: E402
+
 try:
-    from dynasir import process_data_from_owid, DataContainer, Model
+    from dynasir import DataContainer
 except ImportError:
     print("ERROR: dynasir package not installed.")
     exit(1)
@@ -33,9 +40,14 @@ def generate_companion_analysis():
     
     print("Generating companion analysis for the paper...")
     
-    # Load data
-    print("Loading data...")
-    data = process_data_from_owid(include_vaccination=False)
+    # Load frozen data offline
+    print("Loading frozen OWID_WRL data...")
+    data = load_frozen_owid(
+        iso_code="OWID_WRL",
+        cadence="raw_daily_full",
+        end_date=SUBMITTED_END_DATE,
+        verify=True,
+    )
     container = DataContainer(data)
     data_full = container.data[['C', 'D', 'I', 'R', 'N']].dropna()
     
@@ -108,7 +120,7 @@ def generate_companion_analysis():
     
     plt.tight_layout()
     plt.savefig(figures_dir / '01_parameter_trajectories.png', dpi=300, bbox_inches='tight')
-    print(f"✓ Saved: 01_parameter_trajectories.png")
+    print(f"[OK] Saved: 01_parameter_trajectories.png")
     plt.close()
     
     # FIGURE 2: Basic Reproduction Number
@@ -130,7 +142,7 @@ def generate_companion_analysis():
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig(figures_dir / '02_R0_evolution.png', dpi=300, bbox_inches='tight')
-    print(f"✓ Saved: 02_R0_evolution.png")
+    print(f"[OK] Saved: 02_R0_evolution.png")
     plt.close()
     
     # FIGURE 3: Compartment Comparison
@@ -169,7 +181,7 @@ def generate_companion_analysis():
 
     plt.tight_layout()
     plt.savefig(figures_dir / '03_compartments.png', dpi=300, bbox_inches='tight')
-    print(f"✓ Saved: 03_compartments.png")
+    print(f"[OK] Saved: 03_compartments.png")
     plt.close()
     
     # FIGURE 4: Parameter Drift Illustration
@@ -199,10 +211,10 @@ def generate_companion_analysis():
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
     plt.savefig(figures_dir / '04_parameter_drift.png', dpi=300, bbox_inches='tight')
-    print(f"✓ Saved: 04_parameter_drift.png")
+    print(f"[OK] Saved: 04_parameter_drift.png")
     plt.close()
     
-    print(f"\n✓ All companion figures saved to: {figures_dir}")
+    print(f"\n[OK] All companion figures saved to: {figures_dir}")
     print(f"\nFigures generated:")
     print(f"  - 01_parameter_trajectories.png: Time series of α(t), β(t), γ(t)")
     print(f"  - 02_R0_evolution.png: Dynamic basic reproduction number")

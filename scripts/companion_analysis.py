@@ -148,13 +148,17 @@ def generate_companion_analysis():
     # FIGURE 3: Compartment Comparison
     print("Creating Figure 3: SIRD Compartments...")
     fig, axes = plt.subplots(2, 2, figsize=(14, 10))
-    fig.suptitle('SIRD Model Compartments Over Time', fontsize=16, fontweight='bold')
+    fig.suptitle(
+        'SIRD Model Compartments Over Time (Observed vs. Delay-Reconstructed Proxies, L=14d)',
+        fontsize=15,
+        fontweight='bold',
+    )
     
     compartments = [
-        (0, 'S', 'Susceptible', 'blue'),
-        (1, 'I', 'Infected', 'red'),
-        (2, 'R', 'Recovered', 'green'),
-        (3, 'D', 'Deceased', 'black'),
+        (0, 'S', 'Derived Susceptible Proxy (N - C)', 'blue'),
+        (1, 'I', 'Delay-Reconstructed Infected Proxy (L=14d)', 'red'),
+        (2, 'R', 'Delay-Reconstructed Recovered Proxy (L=14d)', 'green'),
+        (3, 'D', 'Observed Deceased (7-day smoothed)', 'black'),
     ]
 
     # Susceptible (S) is not part of the SIRD-ready frame above, so source all
@@ -173,7 +177,7 @@ def generate_companion_analysis():
         ax.fill_between(train_dates, data_comp.iloc[:len(train_dates)].min(), 
                         data_comp.iloc[:len(train_dates)].max(), alpha=0.1, color=color)
         
-        ax.set_title(f'{name} Compartment', fontsize=12, fontweight='bold')
+        ax.set_title(name, fontsize=12, fontweight='bold')
         ax.set_ylabel('Count', fontsize=11)
         ax.set_xlabel('Date', fontsize=11)
         ax.tick_params(axis='x', rotation=45)

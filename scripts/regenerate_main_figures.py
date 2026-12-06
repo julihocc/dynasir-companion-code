@@ -1,9 +1,10 @@
-"""Regenerate main-manuscript figures for paper/figures/ from frozen inputs (#5).
+"""Regenerate main-manuscript figures for paper/figures/ from frozen inputs (#5, #6).
 
-Produces the three data-driven main figures using the EXACT same canonical
+Produces the four data-driven main figures using the EXACT same canonical
 configuration and date-matched predictions as benchmark_static_vs_dynamic.py:
 - sird_compartments_visualization.png  (Fig 1: S, I, R, D over full history)
 - time_dependent_rates_visualization.png (Fig 2: alpha/beta/gamma over history)
+- parameter_drift_visualization.png (Fig 3: estimated alpha(t) vs training mean)
 - forecasting_analysis_visualization.png (Fig 4: 12-step forecast vs actual)
 """
 
@@ -179,6 +180,70 @@ def fig_rates(full: pd.DataFrame, n_fit: int) -> None:
     print(f"  saved {out.name}")
 
 
+def fig_parameter_drift(full: pd.DataFrame, n_fit: int) -> None:
+    """Fig 3: Estimated transmission rate drift relative to training-window mean."""
+    print("Figure 3: parameter drift...")
+    dates = full.index
+    alpha_smooth = full["alpha"].rolling(14).mean()
+    alpha_train_mean = float(alpha_smooth.iloc[:n_fit].mean())
+    forecast_start = dates[n_fit]
+
+    fig, ax = plt.subplots(figsize=(14, 8))
+    ax.plot(
+        dates,
+        alpha_smooth.values,
+        color="#1D4ED8",
+        linewidth=2.5,
+        alpha=0.9,
+        label=r"Estimated $\alpha(t)$ (14-day trailing MA)",
+    )
+    ax.axhline(
+        alpha_train_mean,
+        color="#DC2626",
+        linestyle="--",
+        linewidth=2.5,
+        alpha=0.9,
+        label=rf"Training-window mean $\bar{{\alpha}}_{{\mathrm{{train}}}} = {alpha_train_mean:.4f}$",
+    )
+    ax.fill_between(
+        dates,
+        alpha_train_mean,
+        alpha_smooth.values,
+        where=(alpha_smooth.values > alpha_train_mean),
+        alpha=0.25,
+        color="#16A34A",
+        label=r"Static mean < Estimated $\alpha(t)$",
+    )
+    ax.fill_between(
+        dates,
+        alpha_train_mean,
+        alpha_smooth.values,
+        where=(alpha_smooth.values < alpha_train_mean),
+        alpha=0.25,
+        color="#EF4444",
+        label=r"Static mean > Estimated $\alpha(t)$",
+    )
+    ax.axvline(
+        forecast_start,
+        color="#7E22CE",
+        linestyle="--",
+        linewidth=2.0,
+        alpha=0.65,
+        label=f"Forecast Start ({forecast_start.strftime('%Y-%m-%d')})",
+    )
+
+    ax.set_title("Estimated Transmission Rate Drift vs. Training-Window Mean", fontsize=14, fontweight="bold")
+    ax.set_ylabel(r"Estimated Transmission Rate $\alpha(t)$", fontsize=12)
+    ax.set_xlabel("Date", fontsize=12)
+    ax.legend(loc="best", fontsize=10)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    out = FIGURES_DIR / "parameter_drift_visualization.png"
+    plt.savefig(out, dpi=300, bbox_inches="tight")
+    plt.close()
+    print(f"  saved {out.name}")
+
+
 def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
     """Fig 4: 12-step held-out forecast vs actual sourced directly from benchmark CSV.
 
@@ -318,6 +383,7 @@ def main() -> None:
     )
     fig_compartments(full, n_fit)
     fig_rates(full, n_fit)
+    fig_parameter_drift(full, n_fit)
     fig_forecast(DATE_MATCHED_PATH)
     print("Done.")
 

@@ -122,3 +122,39 @@ def test_latex_macros_match_canonical_csvs_byte_for_byte() -> None:
     assert m_naive and m_arima
     assert m_naive.group(1) == f"{diff_naive:,.1f}"
     assert m_arima.group(1) == f"{diff_arima:,.1f}"
+
+
+def test_issue6_smape_table_fig3_and_notation_guards() -> None:
+    actual_tex = LATEX_TEX.read_text(encoding="utf-8")
+    supp_match = re.search(
+        r"\\newcommand\{\\BenchmarkSuppSummaryRows\}\{(.*?)\}\n\\newcommand\{\\BenchmarkDateMatchedCasesRows\}",
+        actual_tex,
+        flags=re.S,
+    )
+    assert supp_match, "Missing \\BenchmarkSuppSummaryRows in benchmark_metrics.tex"
+    supp_rows = [line for line in supp_match.group(1).strip().splitlines() if line.strip()]
+    assert len(supp_rows) == 6
+    for row in supp_rows:
+        assert row.count("&") == 8, f"Expected 9 columns in Table S1 row: {row}"
+
+    supp_block = supp_match.group(1)
+    for expected_smape in ("6.9", "5.7", "7.2", "7.9", "200.0"):
+        assert expected_smape in supp_block, f"Expected sMAPE value {expected_smape} in Table S1"
+
+    fig3_path = REPO_ROOT / "paper" / "figures" / "parameter_drift_visualization.png"
+    assert fig3_path.is_file(), f"Missing Figure 3 asset: {fig3_path}"
+
+    for script_name in ("regenerate_main_figures.py", "companion_analysis.py"):
+        script_text = (SCRIPTS_DIR / script_name).read_text(encoding="utf-8")
+        assert "Actual α(t)" not in script_text, f"Stale Actual label in {script_name}"
+        assert r"Actual \alpha(t)" not in script_text, f"Stale Actual label in {script_name}"
+        assert "Model Overestimates" not in script_text, f"Inverted shading label in {script_name}"
+        assert "Estimated" in script_text, f"Expected Estimated label in {script_name}"
+
+    article_tex = (REPO_ROOT / "paper" / "article.tex").read_text(encoding="utf-8")
+    assert "O(N)" not in article_tex, "Found overloaded O(N) in paper/article.tex"
+    assert "O(T)" in article_tex, "Expected O(T) Stage 1 complexity notation in paper/article.tex"
+    assert r"\max(|y_{\text{obs},i}|, 1)" in article_tex, "Expected floored MAPE denominator in Eq. (10)"
+    assert r"\text{sMAPE}" in article_tex, "Expected sMAPE equation/definition in paper/article.tex"
+    assert r"$\alpha=1$" not in article_tex and r"\alpha = 1" not in article_tex
+

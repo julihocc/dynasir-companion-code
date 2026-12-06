@@ -93,8 +93,10 @@ def render_benchmark_latex(
         _cmd("DynasirDeathSMAPE", _fmt_dec1(dyn["smape_incident_deaths"])),
         _cmd("DynasirEnsMeanCaseMAE", _fmt_count(ens["mae_incident_cases"])),
         _cmd("DynasirEnsMeanCaseMAPE", _fmt_dec1(ens["mape_incident_cases"])),
+        _cmd("DynasirEnsMeanCaseSMAPE", _fmt_dec1(ens["smape_incident_cases"])),
         _cmd("DynasirEnsMeanDeathMAE", _fmt_dec1(ens["mae_incident_deaths"])),
         _cmd("DynasirEnsMeanDeathMAPE", _fmt_dec1(ens["mape_incident_deaths"])),
+        _cmd("DynasirEnsMeanDeathSMAPE", _fmt_dec1(ens["smape_incident_deaths"])),
         _cmd("NaiveCaseMAE", _fmt_int(nav["mae_incident_cases"])),
         _cmd("NaiveCaseMAPE", _fmt_dec1(nav["mape_incident_cases"])),
         _cmd("NaiveDeathMAE", _fmt_dec1(nav["mae_incident_deaths"])),
@@ -170,8 +172,10 @@ def render_benchmark_latex(
             f"{row['model']} & "
             f"{_fmt_count(row['mae_incident_cases'])} & "
             f"{_fmt_pct_cell(row['mape_incident_cases'])} & "
+            f"{_fmt_pct_cell(row['smape_incident_cases'])} & "
             f"{_fmt_dec1(row['mae_incident_deaths'])} & "
             f"{_fmt_pct_cell(row['mape_incident_deaths'])} & "
+            f"{_fmt_pct_cell(row['smape_incident_deaths'])} & "
             f"{_fmt_int(row['mae_cases'])} & "
             f"{_fmt_dec4(row['mape_cases'])} \\\\"
         )

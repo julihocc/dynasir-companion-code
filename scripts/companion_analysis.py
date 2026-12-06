@@ -185,33 +185,68 @@ def generate_companion_analysis():
     plt.close()
     
     # FIGURE 4: Parameter Drift Illustration
-    print("Creating Figure 4: Static vs. Dynamic Parameter Assumption...")
+    print("Creating Figure 4: Estimated Transmission Rate Drift...")
     fig, ax = plt.subplots(figsize=(14, 8))
-    
-    # Compute moving average for cleaner visualization
+
+    # Causal 14-day trailing moving average and strictly training-window mean (no test leakage)
     window = 14
-    alpha_smooth = pd.Series(alpha_t).rolling(window, center=True).mean().values
-    alpha_mean = np.nanmean(alpha_smooth)
-    
-    ax.plot(dates, alpha_smooth, 'b-', linewidth=3, alpha=0.8, label='Actual α(t) - Time-Varying')
-    ax.axhline(alpha_mean, color='r', linestyle='--', linewidth=3, alpha=0.8, 
-              label=f'Static Assumption: α={alpha_mean:.4f}')
-    
-    ax.fill_between(dates, alpha_mean, alpha_smooth, where=(alpha_smooth > alpha_mean), 
-                    alpha=0.3, color='green', label='Model Overestimates (α > mean)')
-    ax.fill_between(dates, alpha_mean, alpha_smooth, where=(alpha_smooth < alpha_mean), 
-                    alpha=0.3, color='red', label='Model Underestimates (α < mean)')
-    
-    ax.axvline(train_dates[-1], color='purple', linestyle='--', linewidth=2, alpha=0.5, label='Forecast Start')
-    
-    ax.set_title('Parameter Drift: Why Static Parameters Fail', fontsize=14, fontweight='bold')
-    ax.set_ylabel('Infection Rate α(t)', fontsize=12)
-    ax.set_xlabel('Date', fontsize=12)
-    ax.legend(loc='best', fontsize=11)
+    alpha_smooth = pd.Series(alpha_t, index=dates).rolling(window).mean()
+    alpha_train_mean = float(alpha_smooth.iloc[:n_fit].mean())
+
+    ax.plot(
+        dates,
+        alpha_smooth.values,
+        "b-",
+        linewidth=2.5,
+        alpha=0.85,
+        label=r"Estimated $\alpha(t)$ (14-day trailing MA)",
+    )
+    ax.axhline(
+        alpha_train_mean,
+        color="r",
+        linestyle="--",
+        linewidth=2.5,
+        alpha=0.85,
+        label=rf"Training-window mean $\bar{{\alpha}}_{{\mathrm{{train}}}} = {alpha_train_mean:.4f}$",
+    )
+
+    ax.fill_between(
+        dates,
+        alpha_train_mean,
+        alpha_smooth.values,
+        where=(alpha_smooth.values > alpha_train_mean),
+        alpha=0.25,
+        color="green",
+        label=r"Static mean < Estimated $\alpha(t)$",
+    )
+    ax.fill_between(
+        dates,
+        alpha_train_mean,
+        alpha_smooth.values,
+        where=(alpha_smooth.values < alpha_train_mean),
+        alpha=0.25,
+        color="red",
+        label=r"Static mean > Estimated $\alpha(t)$",
+    )
+
+    forecast_start = dates[n_fit]
+    ax.axvline(
+        forecast_start,
+        color="purple",
+        linestyle="--",
+        linewidth=2,
+        alpha=0.6,
+        label=f"Forecast Start ({forecast_start.strftime('%Y-%m-%d')})",
+    )
+
+    ax.set_title("Estimated Transmission Rate Drift vs. Training-Window Mean", fontsize=14, fontweight="bold")
+    ax.set_ylabel(r"Estimated Transmission Rate $\alpha(t)$", fontsize=12)
+    ax.set_xlabel("Date", fontsize=12)
+    ax.legend(loc="best", fontsize=10)
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(figures_dir / '04_parameter_drift.png', dpi=300, bbox_inches='tight')
-    print(f"[OK] Saved: 04_parameter_drift.png")
+    plt.savefig(figures_dir / "04_parameter_drift.png", dpi=300, bbox_inches="tight")
+    print("[OK] Saved: 04_parameter_drift.png")
     plt.close()
     
     print(f"\n[OK] All companion figures saved to: {figures_dir}")

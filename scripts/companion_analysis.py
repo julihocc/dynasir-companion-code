@@ -123,26 +123,83 @@ def generate_companion_analysis():
     print(f"[OK] Saved: 01_parameter_trajectories.png")
     plt.close()
     
-    # FIGURE 2: Basic Reproduction Number
-    print("Creating Figure 2: R₀(t) Over Time...")
+    # FIGURE 2: Active-Pool vs N-Scaled Reproduction Numbers & Reff(t)
+    print("Creating Figure 2: Active-Pool R0(t), Reff(t), and N-Scaled R0^std(t) Over Time...")
     fig, ax = plt.subplots(figsize=(14, 6))
-    
+
+    s_t = rates_full["S"].values
+    i_t = rates_full["I"].values
+    n_t = rates_full["N"].values
+
     R0_t = alpha_t / (beta_t + gamma_t)
-    ax.plot(dates, R0_t, 'purple', linewidth=3, alpha=0.8, label='R₀(t) - Time-Varying')
-    ax.axhline(1.0, color='red', linestyle='--', linewidth=2, alpha=0.7, label='R₀=1 (Epidemic Threshold)')
-    ax.axvline(train_dates[-1], color='blue', linestyle='--', linewidth=2, alpha=0.5, label='Forecast Start')
-    
-    ax.fill_between(dates, 0, R0_t, where=(R0_t >= 1), alpha=0.2, color='red', label='Growth Phase (R₀>1)')
-    ax.fill_between(dates, 0, R0_t, where=(R0_t < 1), alpha=0.2, color='green', label='Decline Phase (R₀<1)')
-    
-    ax.set_title('Basic Reproduction Number R₀(t): Dynamic Evolution', fontsize=14, fontweight='bold')
-    ax.set_ylabel('R₀(t)', fontsize=12)
-    ax.set_xlabel('Date', fontsize=12)
-    ax.legend(loc='best', fontsize=11)
+    Reff_t = R0_t * (s_t / (s_t + i_t))
+    R0_std_t = Reff_t * (n_t / s_t)
+
+    r0_ma14 = pd.Series(R0_t, index=dates).rolling(14).mean()
+    reff_ma14 = pd.Series(Reff_t, index=dates).rolling(14).mean()
+    r0_std_ma14 = pd.Series(R0_std_t, index=dates).rolling(14).mean()
+
+    ax.plot(
+        dates,
+        r0_ma14.values,
+        color="#6D28D9",
+        linewidth=2.4,
+        alpha=0.9,
+        label=r"Active-pool $R_0(t) = \alpha(t)/(\beta(t)+\gamma(t))$ (14-day MA)",
+    )
+    ax.plot(
+        dates,
+        reff_ma14.values,
+        color="#0F766E",
+        linewidth=1.8,
+        linestyle=":",
+        alpha=0.95,
+        label=r"Effective $R_{\mathrm{eff}}(t) = R_0(t)\,\hat{S}(t)/(\hat{S}(t)+\hat{I}(t))$ (14-day MA)",
+    )
+    ax.plot(
+        dates,
+        r0_std_ma14.values,
+        color="#D97706",
+        linewidth=2.0,
+        linestyle="--",
+        alpha=0.9,
+        label=r"$N$-scaled $R_0^{\mathrm{std}}(t) = R_{\mathrm{eff}}(t)\,N(t)/\hat{S}(t)$ (14-day MA)",
+    )
+    ax.axhline(1.0, color="#DC2626", linestyle="--", linewidth=1.8, alpha=0.8, label=r"Threshold $R = 1$")
+    ax.axvline(train_dates[-1], color="#1D4ED8", linestyle="--", linewidth=2, alpha=0.6, label="Forecast Start")
+
+    ax.fill_between(
+        dates,
+        0,
+        reff_ma14.values,
+        where=(reff_ma14.values >= 1.0),
+        alpha=0.14,
+        color="#DC2626",
+        label=r"Growth Phase ($R_{\mathrm{eff}} \geq 1$)",
+    )
+    ax.fill_between(
+        dates,
+        0,
+        reff_ma14.values,
+        where=(reff_ma14.values < 1.0),
+        alpha=0.14,
+        color="#16A34A",
+        label=r"Decline Phase ($R_{\mathrm{eff}} < 1$)",
+    )
+
+    ax.set_title(
+        r"Dynamic Reproduction Ratios (OWID_WRL): Active-Pool $R_0(t)$, $R_{\mathrm{eff}}(t)$, and $N$-Scaled $R_0^{\mathrm{std}}(t)$",
+        fontsize=13.5,
+        fontweight="bold",
+    )
+    ax.set_ylabel("Reproduction Ratio (dimensionless)", fontsize=11.5)
+    ax.set_xlabel("Date", fontsize=11.5)
+    ax.set_ylim(0.0, 3.8)
+    ax.legend(loc="upper right", fontsize=9.5, ncol=2)
     ax.grid(True, alpha=0.3)
     plt.tight_layout()
-    plt.savefig(figures_dir / '02_R0_evolution.png', dpi=300, bbox_inches='tight')
-    print(f"[OK] Saved: 02_R0_evolution.png")
+    plt.savefig(figures_dir / "02_R0_evolution.png", dpi=300, bbox_inches="tight")
+    print("[OK] Saved: 02_R0_evolution.png")
     plt.close()
     
     # FIGURE 3: Compartment Comparison

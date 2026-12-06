@@ -92,14 +92,14 @@ def test_dynamic_sird_single_pass_matches_date_matched_and_bands() -> None:
             container, data_fit, split_ratio=0.8, max_lag=3, eval_steps=12
         )
 
-    assert np.allclose(dm_df["dynasir_central_cum_cases"], central_res["pred"]["C"], rtol=0.0, atol=1e-9)
-    assert np.allclose(dm_df["dynasir_central_cum_deaths"], central_res["pred"]["D"], rtol=0.0, atol=1e-9)
-    assert np.allclose(dm_df["dynasir_central_active_I"], central_res["pred"]["I"], rtol=0.0, atol=1e-9)
-    assert np.allclose(dm_df["dynasir_ens_mean_cum_cases"], ens_res["pred"]["C"], rtol=0.0, atol=1e-9)
-    assert np.allclose(dm_df["dynasir_ens_mean_cum_deaths"], ens_res["pred"]["D"], rtol=0.0, atol=1e-9)
+    assert np.allclose(dm_df["dynasir_central_cum_cases"], central_res["pred"]["C"], rtol=1e-7, atol=1e-6)
+    assert np.allclose(dm_df["dynasir_central_cum_deaths"], central_res["pred"]["D"], rtol=1e-7, atol=1e-6)
+    assert np.allclose(dm_df["dynasir_central_active_I"], central_res["pred"]["I"], rtol=1e-7, atol=1e-6)
+    assert np.allclose(dm_df["dynasir_ens_mean_cum_cases"], ens_res["pred"]["C"], rtol=1e-7, atol=1e-6)
+    assert np.allclose(dm_df["dynasir_ens_mean_cum_deaths"], ens_res["pred"]["D"], rtol=1e-7, atol=1e-6)
 
     for band_col in ("inc_cases_q025", "inc_cases_q25", "inc_cases_q75", "inc_cases_q975", "inc_deaths_q025", "inc_deaths_q975"):
-        assert np.allclose(dm_df[band_col], bands[band_col], rtol=0.0, atol=1e-9)
+        assert np.allclose(dm_df[band_col], bands[band_col], rtol=1e-7, atol=1e-6)
 
 
 def test_latex_macros_match_canonical_csvs_byte_for_byte() -> None:

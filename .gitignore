@@ -61,3 +61,6 @@ htmlcov/
 !data/frozen/
 !data/frozen/**
 
+
+# Rolling-origin checkpoint cache
+.rolling_origin_cache/

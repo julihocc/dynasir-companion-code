@@ -94,12 +94,12 @@ python companion_analysis.py
   - `03_compartments.png`
   - `04_parameter_drift.png`
 
-### 3. `sensitivity_diagnostics.py`
+### 3. `sensitivity_diagnostics.py` (Exploratory Single-Origin Diagnostic)
 
-**Purpose**: Quantify robustness of the hybrid pipeline to preprocessing and model-order choices.
+**Purpose**: Quantify exploratory sensitivity of the hybrid pipeline on the single `8--19 February 2025` split (`R3.3`) across smoothing window sizes and VAR maximum lag values (not used for hyperparameter selection).
 
 **What it does**:
-- Runs a grid over Savitzky-Golay window sizes and VAR maximum lag values
+- Runs a post-hoc exploratory grid over Savitzky-Golay / trailing window sizes and VAR maximum lag values on the 80/20 split (`t_stop = 2025-02-07`)
 - Computes MAE, RMSE, and MAPE for confirmed cases and deaths
 - Writes summary CSV tables for manuscript reporting
 - Produces publication-ready diagnostics:
@@ -121,6 +121,38 @@ python sensitivity_diagnostics.py
   - `sensitivity_window_heatmap_mape_cases.png`
   - `sensitivity_lag_tradeoff.png`
   - `residual_acf_pacf_cases.png`
+
+### 4. `rolling_origin_benchmark.py`
+
+**Purpose**: Run the causal expanding-window rolling-origin evaluation across the full held-out spans of both clean frozen `OWID_WRL` cadences (`daily_verified` through `2023-04-30`, `h = 1..14` days; `weekly_2020_2026` through `2026-05-17`, `h = 1..4` weeks) with chronological 60/20/20 splits (`R2.3`, `R3.3`).
+
+**What it does**:
+- Truncates raw records to `t <= t_0` at a single point (`truncate_raw`) before any smoothing, Stage 1 reconstruction, VAR fit, or baseline fit, and checks parity with stock `dynasir` at the first origin of each cadence. Causality is tested in `tests/test_rolling_origin.py` by passing untruncated original and perturbed frames through the production entry point, with a negative control (an injected one-step look-ahead must make the check fail)
+- Selects `window` and `max_lag` on pre-test validation origins by raw-target mean sMAPE (`33` daily and `63` weekly validation origins). Raw-target selection favours short windows by construction
+- Evaluates `stickbreaking_log_alpha` and stock `dynasir` (default and validation-tuned) against ARIMA(p,1,q) on log incidence, Static SIRD, Linear Trend, and cumulative persistence (zero incidence, sMAPE 200% by construction) across `33` daily and `63` weekly held-out origins, on smoothed and raw OWID incident targets. The stationary ARMA-on-levels specification of Table 1 is kept as `arma_levels` for continuity; it reverts to the full-history mean and is not a fair comparator after 2023. No comparator carries recent raw incidence forward (scoped to Issue `#11`)
+- Computes horizon-by-horizon errors and paired comparisons: Harvey-Leybourne-Newbold modified Diebold-Mariano tests with the rectangular kernel at the overlap order, Holm-adjusted within a primary family of 36 tests fixed in code (not pre-registered), a wider-window Bartlett sensitivity p-value, moving-block bootstrap 95% intervals (block length `ceil(2 K^(1/3))`), and descriptive Wilcoxon signed-rank p-values (the test assumes independent differentials)
+- Writes `rolling_origin_diagnostics.csv`: platform and library versions, AIC-lag-at-bound share, VAR fallback and optimizer non-convergence counts, concentration of mean MAE in single origins, and the reporting-dump origin that dominates the tuned-stock death error
+
+**Usage**:
+```bash
+python rolling_origin_benchmark.py                      # all stages, checkpointed
+python rolling_origin_benchmark.py --stage validation   # or: daily, weekly, finalize
+python rolling_origin_benchmark.py --stage daily --origin-range 0:16 --workers 4
+```
+
+Single-shot and staged runs share one checkpointed code path. Checkpoints live in `.rolling_origin_cache/` (ignored by git) and are keyed on a SHA-256 of the harness sources, the installed `dynasir` sources, library versions, the frozen inputs, and the tuned hyperparameters, so stale results are never reused. A full run takes about six minutes on four cores.
+
+**Reproducibility**: DynaSIR, Static SIRD, Linear Trend, and persistence rows reproduce across platforms to floating-point noise. ARIMA rows depend on the likelihood optimizer and can differ slightly between platforms; the generating platform is recorded in `rolling_origin_diagnostics.csv`, and the consistency test compares the macro file with the committed CSVs.
+
+**Output**:
+- `paper/companion_figures/rolling_origin/rolling_origin_validation_grid.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_per_origin.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_summary.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_by_horizon.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_paired_tests.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_diagnostics.csv`
+- `paper/companion_figures/rolling_origin/rolling_origin_evaluation.png`
+- `paper/generated/rolling_origin_metrics.tex`
 
 ## Requirements
 

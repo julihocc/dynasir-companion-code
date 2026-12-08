@@ -5,26 +5,31 @@ across the full held-out spans of both clean frozen OWID_WRL cadences:
 1. Verified pre-PHEIC daily series (2020-01-04 to 2023-04-30; h = 1..14 days,
    7-day origin stride):
    - Initial train: <= 2022-01-02 (60%)
-   - Pre-test validation: 2022-01-03..2022-08-31 (33 weekly-spaced origins)
+   - Pre-test validation: targets 2022-01-03..2022-08-31 (33 weekly-spaced
+     origins, 2022-01-02..2022-08-14)
    - Held-out test: 2022-09-01..2023-04-30 (33 weekly-spaced origins,
      2022-08-31..2023-04-12; last target 2023-04-26; 462 horizon steps)
 2. Native complete-week (W-SUN) weekly series through the submitted cutoff
    (2020-01-12 to 2026-05-17; h = 1..4 weeks, 1-week origin stride):
    - Initial train: <= 2023-11-05 (60%)
-   - Pre-test validation: 2023-11-12..2025-02-09 (63 origins)
-   - Held-out test: 2025-02-16..2026-05-17 (63 weekly origins covering the
-     exact 464-day post-2025-02-07 span of R2.3, 2025-02-09..2026-04-19;
-     last target 2026-05-17; 252 horizon steps)
+   - Pre-test validation: targets 2023-11-12..2025-02-09 (63 origins,
+     2023-11-05..2025-01-12)
+   - Held-out test: targets 2025-02-16..2026-05-17 (63 weekly origins,
+     2025-02-09..2026-04-19; 66 complete target weeks = 462 of the 464
+     post-2025-02-07 days of R2.3, the other two days belonging to the
+     first origin week; 252 horizon steps)
 
 At every origin t_0, all preprocessing, smoothing, compartment reconstruction,
 rate transformation, VAR AIC lag selection, and baseline fits observe only raw
-observations at or before t_0. Hyperparameters (smoothing window w and VAR
-max_lag) are selected strictly on pre-test validation origins scored against
-target-neutral raw validation incidence. Held-out forecasts are scored against
-both canonical causally smoothed and raw incident targets, summarized across
-origins and horizons, and compared with two-sided Wilcoxon signed-rank tests,
-overlap-adjusted Bartlett-HAC modified Diebold-Mariano tests, and moving-block
-bootstrap 95% confidence intervals.
+observations at or before t_0 (single truncation point: ``truncate_raw``).
+Hyperparameters (smoothing window w and VAR max_lag) are selected strictly on
+pre-test validation origins scored against raw validation incidence. Held-out
+forecasts are scored against both canonical causally smoothed and raw incident
+targets, summarized across origins and horizons, and compared with
+Harvey-Leybourne-Newbold modified Diebold-Mariano tests (rectangular kernel
+truncated at the overlap order, Holm-adjusted within the primary family),
+moving-block bootstrap 95% confidence intervals, and descriptive two-sided
+Wilcoxon signed-rank statistics.
 
 Outputs:
 - paper/companion_figures/rolling_origin/rolling_origin_validation_grid.csv
@@ -32,6 +37,7 @@ Outputs:
 - paper/companion_figures/rolling_origin/rolling_origin_summary.csv
 - paper/companion_figures/rolling_origin/rolling_origin_by_horizon.csv
 - paper/companion_figures/rolling_origin/rolling_origin_paired_tests.csv
+- paper/companion_figures/rolling_origin/rolling_origin_diagnostics.csv
 - paper/companion_figures/rolling_origin/rolling_origin_evaluation.png (300 DPI)
 - paper/generated/rolling_origin_metrics.tex
 """
@@ -50,9 +56,11 @@ for _env_var in (
 
 import argparse
 import concurrent.futures
+import hashlib
 import logging
 import math
 import pickle
+import platform
 import sys
 import warnings
 from dataclasses import dataclass
@@ -62,13 +70,22 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.ticker  # noqa: F401
 import numpy as np
 import pandas as pd
 from scipy import stats
-from sklearn.metrics import mean_absolute_error, mean_squared_error
 
-warnings.filterwarnings("ignore")
-logging.disable(logging.CRITICAL)
+
+
+def silence_third_party_noise() -> None:
+    """Silence library warnings/logging for batch runs (CLI and pool workers only).
+
+    Deliberately not executed at import time so that importing this module from
+    a test suite does not hide warnings raised by other code.
+    """
+    warnings.filterwarnings("ignore")
+    logging.disable(logging.CRITICAL)
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -78,8 +95,6 @@ from benchmark_static_vs_dynamic import (  # noqa: E402
     _backward_increments,
     _compute_metrics,
     _fit_best_arima_incidence,
-    _safe_mape,
-    _smape,
     simulate_static_sird,
 )
 from frozen_owid_loader import SUBMITTED_END_DATE, load_frozen_owid  # noqa: E402
@@ -94,6 +109,8 @@ from rate_constraints_ablation import (  # noqa: E402
     simulate_sird_guarded,
 )
 from scipy.optimize import differential_evolution  # noqa: E402
+
+from statsmodels.tsa.arima.model import ARIMA  # noqa: E402
 
 try:
     from dynasir import DataContainer, Model
@@ -114,6 +131,7 @@ ORIGIN_CSV_PATH = OUT_DIR / "rolling_origin_per_origin.csv"
 SUMMARY_CSV_PATH = OUT_DIR / "rolling_origin_summary.csv"
 HORIZON_CSV_PATH = OUT_DIR / "rolling_origin_by_horizon.csv"
 PAIRED_CSV_PATH = OUT_DIR / "rolling_origin_paired_tests.csv"
+DIAG_CSV_PATH = OUT_DIR / "rolling_origin_diagnostics.csv"
 FIG_PATH = OUT_DIR / "rolling_origin_evaluation.png"
 LATEX_PATH = REPO_ROOT / "paper" / "generated" / "rolling_origin_metrics.tex"
 
@@ -136,7 +154,6 @@ class CadenceSpec:
     horizon: int
     stride_steps: int
     overlap_lag_q: int
-    block_boot_len: int
     train_end: str
     val_end: str
     w_grid: tuple[int, ...]
@@ -157,7 +174,6 @@ CADENCE_CONFIGS: dict[str, CadenceSpec] = {
         horizon=14,
         stride_steps=7,
         overlap_lag_q=1,
-        block_boot_len=2,
         train_end="2022-01-02",
         val_end="2022-08-31",
         w_grid=(3, 5, 7, 10, 14),
@@ -176,7 +192,6 @@ CADENCE_CONFIGS: dict[str, CadenceSpec] = {
         horizon=4,
         stride_steps=1,
         overlap_lag_q=3,
-        block_boot_len=4,
         train_end="2023-11-05",
         val_end="2025-02-09",
         w_grid=(1, 2, 3),
@@ -192,9 +207,10 @@ MODEL_SPECS: list[tuple[str, str]] = [
     ("dynasir_stick_tuned", "Dynamic SIRD (stick-break, val-tuned)"),
     ("dynasir_stock_default", "Dynamic SIRD (stock v1.0.0, default)"),
     ("dynasir_stock_tuned", "Dynamic SIRD (stock v1.0.0, val-tuned)"),
-    ("arima", "ARIMA Incidence"),
+    ("arima", "ARIMA Incidence (log, d=1)"),
+    ("arma_levels", "ARMA on Levels (Table 1 specification)"),
     ("static_sird", "Static SIRD"),
-    ("naive", "Naive Persistence"),
+    ("naive", "Cumulative Persistence (zero incidence)"),
     ("linear_trend", "Linear Trend"),
 ]
 
@@ -205,9 +221,10 @@ MODEL_TEX_LABELS: dict[str, str] = {
     "dynasir_stick_tuned": r"Dynamic SIRD (stick-break, val-tuned)",
     "dynasir_stock_default": r"Dynamic SIRD (stock \texttt{v1.0.0}, default)",
     "dynasir_stock_tuned": r"Dynamic SIRD (stock \texttt{v1.0.0}, val-tuned)",
-    "arima": r"ARIMA Incidence",
+    "arima": r"ARIMA Incidence ($\log$, $d=1$)",
+    "arma_levels": r"ARMA on Levels (Table~1 specification)",
     "static_sird": r"Static SIRD",
-    "naive": r"Naive Persistence",
+    "naive": r"Cumulative Persistence (zero incidence)",
     "linear_trend": r"Linear Trend",
 }
 
@@ -250,6 +267,17 @@ def build_origins(
             f"val={len(val_origins)}, test={len(test_origins)}"
         )
     return val_origins, test_origins
+
+
+def truncate_raw(raw_df: pd.DataFrame, t0: pd.Timestamp) -> pd.DataFrame:
+    """Return raw records with t <= t0.
+
+    This is the single causal truncation point of the harness: validation,
+    held-out evaluation, and the perturbation checks all obtain their training
+    frame here, so a causality test that passes a full (perturbed) frame through
+    the production entry points exercises exactly this line.
+    """
+    return raw_df.loc[raw_df.index <= pd.Timestamp(t0)].copy()
 
 
 # ---------------------------------------------------------------------------
@@ -345,8 +373,18 @@ def forecast_var_from_stage1(
     spec: CadenceSpec,
     variant: str,
     max_lag: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Fit Stage 2 VAR (with constant-column fallback) and integrate SIRD forward."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, object]]:
+    """Fit Stage 2 VAR (with constant-column fallback) and integrate SIRD forward.
+
+    A latent column whose sample standard deviation is below
+    ``MIN_LATENT_COL_STD`` (or not finite) is treated as constant for both
+    variants and held at its last value; the remaining columns are forecast by a
+    VAR (two or more columns) or a fixed-order autoregression (one column). The
+    path taken is returned as ``info["var_path"]`` in
+    {"full_var", "partial_var", "autoreg", "constant"} together with
+    ``info["selected_lag"]`` and ``info["lag_bound"]`` (the effective AIC
+    search bound), so that a silent fallback is visible in the per-origin CSV.
+    """
     t0 = df_tr.index[-1]
     row0 = df_tr.loc[t0]
     if variant != "stock_indep_logit" and not float(row0["I"]) > 0.0:
@@ -354,17 +392,16 @@ def forecast_var_from_stage1(
 
     cols = list(fit_df.columns)
     col_std = fit_df.std(ddof=1)
-    varying_cols = [c for c in cols if np.isfinite(col_std[c]) and col_std[c] >= 1e-10]
+    varying_cols = [
+        c for c in cols if np.isfinite(col_std[c]) and col_std[c] >= MIN_LATENT_COL_STD
+    ]
     const_cols = [c for c in cols if c not in varying_cols]
 
     f_idx = make_forecast_index(df_tr.index, steps=spec.horizon, frequency=spec.freq)
     eff_max_lag = min(int(max_lag), max(1, (len(fit_df) - 3) // max(1, len(varying_cols))))
 
     if len(varying_cols) == len(cols):
-        if variant != "stock_indep_logit" and float(col_std.min()) < MIN_LATENT_COL_STD:
-            raise RuntimeError(
-                f"Near-constant VAR column at {t0}: min std = {float(col_std.min()):.3e}"
-            )
+        var_path = "full_var"
         vf = VARForecaster(fit_df)
         vf.create_model()
         vf.fit(max_lag=eff_max_lag, ic="aic")
@@ -375,6 +412,7 @@ def forecast_var_from_stage1(
             for lvl, arr in zip(FORECASTING_LEVELS, (lo_arr, pt_arr, hi_arr))
         }
     elif len(varying_cols) >= 2:
+        var_path = "partial_var"
         vf = VARForecaster(fit_df[varying_cols])
         vf.create_model()
         vf.fit(max_lag=eff_max_lag, ic="aic")
@@ -386,9 +424,10 @@ def forecast_var_from_stage1(
         pt_df = pt_df[cols]
         lvl_map = {"point": pt_df, "lower": pt_df, "upper": pt_df}
     elif len(varying_cols) == 1:
+        var_path = "autoreg"
         vcol = varying_cols[0]
-        ar_fit = AutoReg(fit_df[vcol].to_numpy(dtype=float), lags=min(eff_max_lag, 3)).fit()
-        selected_lag = int(len(ar_fit.model._lags)) if hasattr(ar_fit.model, "_lags") else 1
+        selected_lag = int(eff_max_lag)  # fixed order: no information criterion here
+        ar_fit = AutoReg(fit_df[vcol].to_numpy(dtype=float), lags=selected_lag).fit()
         pred_v = np.asarray(
             ar_fit.predict(start=len(fit_df), end=len(fit_df) + spec.horizon - 1),
             dtype=float,
@@ -399,6 +438,7 @@ def forecast_var_from_stage1(
         pt_df = pt_df[cols]
         lvl_map = {"point": pt_df, "lower": pt_df, "upper": pt_df}
     else:
+        var_path = "constant"
         selected_lag = 0
         pt_df = pd.DataFrame(
             {c: np.full(spec.horizon, float(fit_df[c].iloc[-1]), dtype=float) for c in cols},
@@ -423,23 +463,77 @@ def forecast_var_from_stage1(
     c_pt = i_pt + r_pt + d_pt
     pred_inc_c = _backward_increments(c_pt, float(row0["C"]))
     pred_inc_d = _backward_increments(d_pt, float(row0["D"]))
-    return c_pt, d_pt, pred_inc_c, pred_inc_d, selected_lag
+    info: dict[str, object] = {
+        "selected_lag": int(selected_lag),
+        "lag_bound": int(eff_max_lag),
+        "var_path": var_path,
+    }
+    return c_pt, d_pt, pred_inc_c, pred_inc_d, info
+
+
+ARIMA_LOGDIFF_MAX_ORDER = 3
+
+
+def fit_best_arima_logdiff(increments: np.ndarray):
+    """AIC-select ARIMA(p,1,q), p,q <= 3, on log1p of non-negative incidence.
+
+    Epidemic incidence is non-stationary in level and multiplicative in scale, so
+    the reference ARIMA comparator differences the log series once. (The legacy
+    ARMA(p,0,q)-with-constant on untransformed levels, kept as ``arma_levels``
+    for continuity with Table 1, reverts to the full-history sample mean.)
+    Preference is given to fits whose likelihood optimizer reports convergence;
+    returns (fit, order, aic, n_nonconverged_candidates).
+    """
+    y = np.log1p(np.maximum(np.asarray(increments, dtype=float).reshape(-1), 0.0))
+    y = y[np.isfinite(y)]
+    if len(y) < 10:
+        raise RuntimeError("not enough finite increments for ARIMA fitting")
+
+    best: tuple[bool, float, object, tuple[int, int, int]] | None = None
+    n_nonconverged = 0
+    for p_ord in range(ARIMA_LOGDIFF_MAX_ORDER + 1):
+        for q_ord in range(ARIMA_LOGDIFF_MAX_ORDER + 1):
+            order = (p_ord, 1, q_ord)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    fit = ARIMA(y, order=order).fit()
+            except Exception:
+                continue
+            if not np.isfinite(fit.aic):
+                continue
+            converged = bool(getattr(fit, "mle_retvals", {}).get("converged", True))
+            if not converged:
+                n_nonconverged += 1
+            cand = (converged, float(fit.aic), fit, order)
+            if best is None or (cand[0], -cand[1]) > (best[0], -best[1]):
+                best = cand
+    if best is None:
+        raise RuntimeError("all ARIMA(p,1,q) orders failed")
+    return best[2], best[3], best[1], n_nonconverged
 
 
 def forecast_baselines_origin(
     raw_train_df: pd.DataFrame,
     spec: CadenceSpec,
-) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int | None]]:
-    """Run all 4 baseline comparators strictly from raw observations <= t_0."""
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, object]]]:
+    """Run all baseline comparators strictly from raw observations <= t_0.
+
+    Static SIRD and Linear Trend are full-history constant-parameter fits; the
+    cumulative-persistence row predicts zero incidence (sMAPE 200% by
+    construction). No comparator here carries recent raw incidence forward
+    (incidence-persistence baselines are scoped to Issue #11); the reference
+    ARIMA nests a driftless random walk on smoothed log incidence.
+    """
     dc_tr = DataContainer(raw_train_df, window=spec.w_ref)
     fit_ref = dc_tr.data[["C", "D", "I", "R", "N"]].dropna()
     c_anchor = float(fit_ref["C"].iloc[-1])
     d_anchor = float(fit_ref["D"].iloc[-1])
     steps = spec.horizon
 
-    out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int | None]] = {}
+    out: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, object]]] = {}
 
-    # 1. Naive persistence
+    # 1. Cumulative persistence (zero predicted incidence)
     c_naive = np.full(steps, c_anchor, dtype=float)
     d_naive = np.full(steps, d_anchor, dtype=float)
     out["naive"] = (
@@ -447,7 +541,7 @@ def forecast_baselines_origin(
         d_naive,
         _backward_increments(c_naive, c_anchor),
         _backward_increments(d_naive, d_anchor),
-        None,
+        {},
     )
 
     # 2. Endpoint-anchored OLS linear trend
@@ -462,7 +556,7 @@ def forecast_baselines_origin(
         d_trend,
         _backward_increments(c_trend, c_anchor),
         _backward_increments(d_trend, d_anchor),
-        None,
+        {},
     )
 
     # 3. Static SIRD (seeded DE on full training window, ODE initialized at endpoint)
@@ -481,9 +575,11 @@ def forecast_baselines_origin(
                 s0, i0, r0, d0, pop0, beta, gamma, mu, len(fit_ref)
             )
             c_sim = i_sim + r_sim + d_sim
-            return float(np.sum((c_sim - c_obs) ** 2) + np.sum((d_sim - d_obs) ** 2))
+            val = float(np.sum((c_sim - c_obs) ** 2) + np.sum((d_sim - d_obs) ** 2))
+            return val if np.isfinite(val) else np.inf
         except Exception:
-            return 1e18
+            # Must exceed every feasible objective value (feasible SSE is ~1e18-1e19).
+            return np.inf
 
     de_res = differential_evolution(
         _de_obj,
@@ -513,29 +609,157 @@ def forecast_baselines_origin(
         d_static,
         _backward_increments(c_static, c_anchor),
         _backward_increments(d_static, d_anchor),
-        None,
+        {"de_success": bool(de_res.success)},
     )
 
     # 4. ARIMA incidence on smoothed training increments
-    def _arima_cum(cum_series: pd.Series) -> np.ndarray:
+    def _train_increments(cum_series: pd.Series) -> tuple[np.ndarray, float]:
         cum = cum_series.astype(float).to_numpy()
         inc = np.maximum(np.nan_to_num(np.diff(cum), nan=0.0, posinf=0.0, neginf=0.0), 0.0)
-        fit, _, _ = _fit_best_arima_incidence(inc)
-        f_inc = np.asarray(fit.forecast(steps=steps), dtype=float).reshape(-1)
-        f_inc = np.maximum(np.nan_to_num(f_inc, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
-        return cum[-1] + np.cumsum(f_inc)
+        return inc, float(cum[-1])
 
-    c_arima = _arima_cum(fit_ref["C"])
-    d_arima = _arima_cum(fit_ref["D"])
+    def _clean_forecast(f_inc: np.ndarray) -> np.ndarray:
+        f_inc = np.asarray(f_inc, dtype=float).reshape(-1)
+        return np.maximum(np.nan_to_num(f_inc, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+
+    # 4a. Reference ARIMA: AIC-selected ARIMA(p,1,q) on log1p incidence
+    #     (median forecast back-transformed with expm1).
+    def _arima_logdiff_cum(
+        cum_series: pd.Series,
+    ) -> tuple[np.ndarray, int, tuple[int, int, int]]:
+        inc, last = _train_increments(cum_series)
+        fit, order, _, n_bad = fit_best_arima_logdiff(inc)
+        with np.errstate(over="ignore"):
+            f_inc = _clean_forecast(np.expm1(np.asarray(fit.forecast(steps=steps), dtype=float)))
+        return last + np.cumsum(f_inc), int(n_bad), order
+
+    c_arima, n_bad_c, ord_c = _arima_logdiff_cum(fit_ref["C"])
+    d_arima, n_bad_d, ord_d = _arima_logdiff_cum(fit_ref["D"])
     out["arima"] = (
         c_arima,
         d_arima,
         _backward_increments(c_arima, c_anchor),
         _backward_increments(d_arima, d_anchor),
-        None,
+        {
+            "arima_nonconverged_candidates": int(n_bad_c + n_bad_d),
+            "arima_order_cases": "-".join(str(v) for v in ord_c),
+            "arima_order_deaths": "-".join(str(v) for v in ord_d),
+        },
+    )
+
+    # 4b. Legacy ARMA(p,0,q) + constant on untransformed levels (Table 1 specification).
+    def _arma_levels_cum(cum_series: pd.Series) -> np.ndarray:
+        inc, last = _train_increments(cum_series)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fit, _, _ = _fit_best_arima_incidence(inc)
+        return last + np.cumsum(_clean_forecast(fit.forecast(steps=steps)))
+
+    c_arma = _arma_levels_cum(fit_ref["C"])
+    d_arma = _arma_levels_cum(fit_ref["D"])
+    out["arma_levels"] = (
+        c_arma,
+        d_arma,
+        _backward_increments(c_arma, c_anchor),
+        _backward_increments(d_arma, d_anchor),
+        {},
     )
 
     return out
+
+
+DYNASIR_VARIANTS: dict[str, str] = {
+    "dynasir_stick_default": "stickbreaking_log_alpha",
+    "dynasir_stick_tuned": "stickbreaking_log_alpha",
+    "dynasir_stock_default": "stock_indep_logit",
+    "dynasir_stock_tuned": "stock_indep_logit",
+}
+
+
+def forecast_all_models(
+    raw_df: pd.DataFrame,
+    t0: pd.Timestamp,
+    spec: CadenceSpec,
+    best_params: dict[str, tuple[int, int]] | None = None,
+    include_baselines: bool = True,
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, object]]]:
+    """Production forecast entry point: every model from a (possibly full) raw frame.
+
+    ``raw_df`` may extend beyond ``t0``; the only access to it is through
+    ``truncate_raw``. With ``best_params=None`` only the default DynaSIR
+    configurations are run (used before validation has selected anything).
+    """
+    raw_tr = truncate_raw(raw_df, t0)
+    configs: list[tuple[str, str, int, int]] = [
+        ("dynasir_stick_default", "stickbreaking_log_alpha", spec.w_ref, DEFAULT_MAX_LAG),
+        ("dynasir_stock_default", "stock_indep_logit", spec.w_ref, DEFAULT_MAX_LAG),
+    ]
+    if best_params is not None:
+        w_stick, ml_stick = best_params["stickbreaking_log_alpha"]
+        w_stock, ml_stock = best_params["stock_indep_logit"]
+        configs += [
+            ("dynasir_stick_tuned", "stickbreaking_log_alpha", int(w_stick), int(ml_stick)),
+            ("dynasir_stock_tuned", "stock_indep_logit", int(w_stock), int(ml_stock)),
+        ]
+
+    preds: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, object]]] = {}
+    stage1_cache: dict[tuple[str, int], tuple[pd.DataFrame, pd.DataFrame]] = {}
+    for model_key, variant, win, ml in configs:
+        cache_key = (variant, int(win))
+        if cache_key not in stage1_cache:
+            stage1_cache[cache_key] = reconstruct_stage1_custom(raw_tr, spec, variant, int(win))
+        df_tr, fit_df = stage1_cache[cache_key]
+        preds[model_key] = forecast_var_from_stage1(df_tr, fit_df, spec, variant, int(ml))
+
+    if include_baselines:
+        preds.update(forecast_baselines_origin(raw_tr, spec))
+    return preds
+
+
+def perturb_post_origin(
+    raw_df: pd.DataFrame, t0: pd.Timestamp, factor: float = 10.0
+) -> pd.DataFrame:
+    """Return a full-length copy of ``raw_df`` whose post-``t0`` increments are scaled."""
+    t0 = pd.Timestamp(t0)
+    raw_pert = raw_df.copy()
+    mask_post = raw_pert.index > t0
+    for col in ("C", "D"):
+        base_val = float(raw_df.loc[t0, col])
+        raw_pert.loc[mask_post, col] = base_val + factor * (raw_df.loc[mask_post, col] - base_val)
+    return raw_pert
+
+
+def assert_post_origin_invariance(
+    spec: CadenceSpec,
+    raw_df: pd.DataFrame,
+    t0: pd.Timestamp,
+    best_params: dict[str, tuple[int, int]] | None = None,
+    include_baselines: bool = False,
+) -> list[str]:
+    """Raise if any forecast changes when only post-origin observations change.
+
+    Both the original and the perturbed frame are passed *untruncated* to
+    ``forecast_all_models``, so the check fails if any step of the production
+    path reads beyond ``t0`` (see the negative control in the test suite).
+    Returns the list of model keys that were checked.
+    """
+    t0 = pd.Timestamp(t0)
+    raw_pert = perturb_post_origin(raw_df, t0)
+    if not bool((raw_pert.loc[raw_pert.index > t0, ["C", "D"]].to_numpy()
+                 != raw_df.loc[raw_df.index > t0, ["C", "D"]].to_numpy()).any()):
+        raise RuntimeError(f"Perturbation at {t0.date()} did not change any post-origin record")
+    base = forecast_all_models(raw_df, t0, spec, best_params, include_baselines)
+    pert = forecast_all_models(raw_pert, t0, spec, best_params, include_baselines)
+    leaking = [
+        key
+        for key in base
+        if not all(np.array_equal(a, b) for a, b in zip(base[key][:4], pert[key][:4]))
+    ]
+    if leaking:
+        raise RuntimeError(
+            f"Post-origin leakage detected on {spec.cadence_id} at {t0.date()}: {leaking}"
+        )
+    return list(base)
 
 
 # ---------------------------------------------------------------------------
@@ -562,7 +786,7 @@ def run_validation_grid(
         }
         for w in spec.w_grid:
             for t0 in val_origins:
-                raw_tr = raw_df.loc[raw_df.index <= t0].copy()
+                raw_tr = truncate_raw(raw_df, t0)
                 df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, variant, w)
 
                 loc0 = int(ref_idx.get_loc(t0))
@@ -586,9 +810,10 @@ def run_validation_grid(
                 )
 
                 for ml in spec.max_lag_grid:
-                    _, _, pred_c, pred_d, sel_lag = forecast_var_from_stage1(
+                    _, _, pred_c, pred_d, var_info = forecast_var_from_stage1(
                         df_tr, fit_df, spec, variant, ml
                     )
+                    sel_lag = int(var_info["selected_lag"])
                     m_raw_c = _compute_metrics(obs_raw_c, pred_c)
                     m_raw_d = _compute_metrics(obs_raw_d, pred_d)
                     m_sm_c = _compute_metrics(obs_sm_c, pred_c)
@@ -683,7 +908,8 @@ def _score_horizon_vectors(
 
 
 def _evaluate_single_test_origin(task: tuple[object, ...]) -> tuple[list[dict], list[dict]]:
-    """Evaluate all 8 models at one held-out origin (worker-safe, deterministic)."""
+    """Evaluate every model at one held-out origin (worker-safe, deterministic)."""
+    silence_third_party_noise()
     (
         cadence_id,
         origin_idx,
@@ -698,29 +924,7 @@ def _evaluate_single_test_origin(task: tuple[object, ...]) -> tuple[list[dict], 
     ) = task
     spec = CADENCE_CONFIGS[str(cadence_id)]
     t0 = pd.Timestamp(t0_str)
-    raw_tr = raw_df.loc[raw_df.index <= t0].copy()
-
-    w_stick, ml_stick = best_params["stickbreaking_log_alpha"]
-    w_stock, ml_stock = best_params["stock_indep_logit"]
-
-    preds: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int | None]] = {}
-
-    # Cache Stage 1 if default and tuned share window
-    stage1_cache: dict[tuple[str, int], tuple[pd.DataFrame, pd.DataFrame]] = {}
-    dynasir_configs = [
-        ("dynasir_stick_default", "stickbreaking_log_alpha", spec.w_ref, DEFAULT_MAX_LAG),
-        ("dynasir_stick_tuned", "stickbreaking_log_alpha", w_stick, ml_stick),
-        ("dynasir_stock_default", "stock_indep_logit", spec.w_ref, DEFAULT_MAX_LAG),
-        ("dynasir_stock_tuned", "stock_indep_logit", w_stock, ml_stock),
-    ]
-    for model_key, variant, win, ml in dynasir_configs:
-        cache_key = (variant, int(win))
-        if cache_key not in stage1_cache:
-            stage1_cache[cache_key] = reconstruct_stage1_custom(raw_tr, spec, variant, int(win))
-        df_tr, fit_df = stage1_cache[cache_key]
-        preds[model_key] = forecast_var_from_stage1(df_tr, fit_df, spec, variant, int(ml))
-
-    preds.update(forecast_baselines_origin(raw_tr, spec))
+    preds = forecast_all_models(raw_df, t0, spec, best_params, include_baselines=True)
 
     origin_rows: list[dict] = []
     horizon_rows: list[dict] = []
@@ -731,7 +935,7 @@ def _evaluate_single_test_origin(task: tuple[object, ...]) -> tuple[list[dict], 
     }
 
     for model_key, _ in MODEL_SPECS:
-        c_pt, d_pt, pred_c, pred_d, sel_lag = preds[model_key]
+        c_pt, d_pt, pred_c, pred_d, info = preds[model_key]
         for target_type, (oc, od) in target_map.items():
             mc = _compute_metrics(oc, pred_c)
             md = _compute_metrics(od, pred_d)
@@ -745,7 +949,15 @@ def _evaluate_single_test_origin(task: tuple[object, ...]) -> tuple[list[dict], 
                     "target_type": target_type,
                     "model_key": model_key,
                     "model_label": MODEL_LABEL_MAP[model_key],
-                    "selected_var_lag": sel_lag,
+                    "selected_var_lag": info.get("selected_lag"),
+                    "var_lag_bound": info.get("lag_bound"),
+                    "var_path": info.get("var_path", ""),
+                    "arima_nonconverged_candidates": info.get(
+                        "arima_nonconverged_candidates"
+                    ),
+                    "arima_order_cases": info.get("arima_order_cases", ""),
+                    "arima_order_deaths": info.get("arima_order_deaths", ""),
+                    "de_success": info.get("de_success"),
                     "mae_cases": mc["mae"],
                     "rmse_cases": mc["rmse"],
                     "mape_cases": mc["mape"],
@@ -786,7 +998,12 @@ def verify_stock_parity_and_causality(
     raw_df: pd.DataFrame,
     first_origin: pd.Timestamp,
 ) -> None:
-    """Assert stock dynasir parity (<= 1e-10 rel diff) and zero post-origin leakage."""
+    """Assert stock dynasir parity (<= 1e-10 rel diff) and post-origin invariance.
+
+    Parity compares the harness (truncate, then smooth and fit) with the library
+    path ``Model(DataContainer(full_series), stop=t0)`` (smooth the full series,
+    then stop), so agreement also shows that the smoother is causal at ``t0``.
+    """
     t0_str = first_origin.strftime("%Y-%m-%d")
     dc_full = DataContainer(raw_df, window=spec.w_ref)
     ref_model = Model(dc_full, stop=t0_str)
@@ -798,7 +1015,7 @@ def verify_stock_parity_and_causality(
     ref_c = ref_model.results["C"]["point|point|point"].to_numpy(dtype=float)[: spec.horizon]
     ref_d = ref_model.results["D"]["point|point|point"].to_numpy(dtype=float)[: spec.horizon]
 
-    raw_tr = raw_df.loc[raw_df.index <= first_origin].copy()
+    raw_tr = truncate_raw(raw_df, first_origin)
     df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, "stock_indep_logit", spec.w_ref)
     c_pt, d_pt, pred_c, pred_d, _ = forecast_var_from_stage1(
         df_tr, fit_df, spec, "stock_indep_logit", DEFAULT_MAX_LAG
@@ -811,29 +1028,9 @@ def verify_stock_parity_and_causality(
             f"rel_c={rel_c:.3e}, rel_d={rel_d:.3e}"
         )
 
-    # 10x post-origin increment perturbation causality check
-    raw_pert = raw_df.copy()
-    mask_post = raw_pert.index > first_origin
-    for col in ("C", "D"):
-        base_val = float(raw_df.loc[first_origin, col])
-        raw_pert.loc[mask_post, col] = base_val + 10.0 * (raw_df.loc[mask_post, col] - base_val)
-
-    raw_pert_tr = raw_pert.loc[raw_pert.index <= first_origin].copy()
-    for var in ("stock_indep_logit", "stickbreaking_log_alpha"):
-        _, _, pc_orig, pd_orig, _ = forecast_var_from_stage1(
-            *reconstruct_stage1_custom(raw_tr, spec, var, spec.w_ref),
-            spec,
-            var,
-            DEFAULT_MAX_LAG,
-        )
-        _, _, pc_pert, pd_pert, _ = forecast_var_from_stage1(
-            *reconstruct_stage1_custom(raw_pert_tr, spec, var, spec.w_ref),
-            spec,
-            var,
-            DEFAULT_MAX_LAG,
-        )
-        if not (np.array_equal(pc_orig, pc_pert) and np.array_equal(pd_orig, pd_pert)):
-            raise RuntimeError(f"Post-origin leakage detected for {var} at {t0_str}")
+    # 10x post-origin increment perturbation: full original and full perturbed
+    # frames go through the production entry point (which owns the truncation).
+    assert_post_origin_invariance(spec, raw_df, first_origin, best_params=None, include_baselines=False)
 
 
 def _build_cadence_test_tasks(
@@ -935,51 +1132,6 @@ def _aggregate_origin_horizon_outputs(
     return per_origin_df, horizon_summary, step_df.drop(columns=["_mrank"])
 
 
-def run_heldout_rolling_benchmark(
-    configs: dict[str, CadenceSpec] = CADENCE_CONFIGS,
-    best_params_by_cadence: dict[str, dict[str, tuple[int, int]]] | None = None,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Run full pre-test validation and leak-free held-out rolling evaluation."""
-    val_frames: list[pd.DataFrame] = []
-    if best_params_by_cadence is None:
-        best_params_by_cadence = {}
-
-    tasks: list[tuple[object, ...]] = []
-    for cad_id, spec in configs.items():
-        raw_df = load_frozen_owid(
-            iso_code=spec.iso_code,
-            cadence=spec.loader_cadence,
-            end_date=spec.end_date,
-            verify=True,
-        )
-        df_ref_full = preprocess_data(raw_df, window=spec.w_ref, frequency=spec.freq).copy()
-        val_origins, test_origins = build_origins(df_ref_full.index, spec)
-
-        # Verify parity & causality before launching workers
-        verify_stock_parity_and_causality(spec, raw_df, test_origins[0])
-
-        if cad_id not in best_params_by_cadence:
-            val_df, best_params = run_validation_grid(spec, raw_df, df_ref_full, val_origins)
-            val_frames.append(val_df)
-            best_params_by_cadence[cad_id] = best_params
-
-        tasks.extend(_build_cadence_test_tasks(cad_id, spec, best_params_by_cadence[cad_id]))
-
-    all_origin_rows: list[dict] = []
-    all_horizon_steps: list[dict] = []
-
-    with concurrent.futures.ProcessPoolExecutor(max_workers=2) as executor:
-        for o_rows, h_rows in executor.map(_evaluate_single_test_origin, tasks):
-            all_origin_rows.extend(o_rows)
-            all_horizon_steps.extend(h_rows)
-
-    per_origin_df, horizon_summary, step_df = _aggregate_origin_horizon_outputs(
-        all_origin_rows, all_horizon_steps
-    )
-    val_grid_df = pd.concat(val_frames, ignore_index=True) if val_frames else pd.DataFrame()
-    return val_grid_df, per_origin_df, horizon_summary, step_df
-
-
 # ---------------------------------------------------------------------------
 # Summary & Paired Statistical Inference
 # ---------------------------------------------------------------------------
@@ -1033,17 +1185,27 @@ def summarize_per_origin(per_origin_df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def default_block_length(n_origins: int) -> int:
+    """Moving-block length ceil(2 K^(1/3)): 7 for K = 33 and 8 for K = 63."""
+    return max(1, int(math.ceil(2.0 * float(n_origins) ** (1.0 / 3.0))))
+
+
 def moving_block_bootstrap_ci(
     diff: np.ndarray,
-    block_len: int,
+    block_len: int | None = None,
     n_boot: int = BOOTSTRAP_REPS,
     seed: int = BOOTSTRAP_SEED,
 ) -> tuple[float, float]:
-    """Compute moving-block bootstrap 95% confidence interval for mean(diff)."""
+    """Moving-block bootstrap 95% percentile interval for mean(diff).
+
+    ``block_len=None`` uses ``default_block_length(len(diff))``.
+    """
     arr = np.asarray(diff, dtype=float)
     m = len(arr)
     if m == 0:
         return np.nan, np.nan
+    if block_len is None:
+        block_len = default_block_length(m)
     b = max(1, min(int(block_len), m))
     n_blocks = int(math.ceil(m / b))
     max_start = m - b + 1
@@ -1056,37 +1218,86 @@ def moving_block_bootstrap_ci(
     return float(lo), float(hi)
 
 
-def bartlett_hac_dm_test(diff: np.ndarray, lag_q: int) -> tuple[float, float]:
-    """Harvey-Leybourne-Newbold modified Diebold-Mariano test with Bartlett HAC."""
+def _autocovariances(diff: np.ndarray, max_lag: int) -> np.ndarray:
+    """Biased sample autocovariances gamma_0..gamma_max_lag (divisor n)."""
     arr = np.asarray(diff, dtype=float)
-    m = len(arr)
-    if m < 3:
-        return 0.0, 1.0
-    d_bar = float(np.mean(arr))
-    u = arr - d_bar
-    gamma_0 = float(np.dot(u, u) / m)
-    q = max(0, min(int(lag_q), m - 2))
-    v_hac = gamma_0
-    for k in range(1, q + 1):
-        gamma_k = float(np.dot(u[k:], u[: m - k]) / m)
-        weight = 1.0 - float(k) / float(q + 1)
-        v_hac += 2.0 * weight * gamma_k
-    if v_hac <= 1e-18:
-        v_hac = gamma_0
-    if v_hac <= 1e-18:
-        return 0.0, 1.0
+    n = len(arr)
+    u = arr - float(np.mean(arr))
+    return np.array(
+        [float(np.dot(u[k:], u[: n - k]) / n) for k in range(0, int(max_lag) + 1)],
+        dtype=float,
+    )
 
-    dm_raw = d_bar / math.sqrt(v_hac / m)
+
+def hln_dm_test(diff: np.ndarray, lag_q: int) -> tuple[float, float, str]:
+    """Harvey-Leybourne-Newbold (1997) modified Diebold-Mariano test.
+
+    Input: loss differentials d_1..d_n (comparator minus reference) and the
+    dependence order q = h - 1 implied by the forecast overlap. The long-run
+    variance uses the rectangular (truncated) kernel, V = g_0 + 2 sum_{k<=q} g_k,
+    for which the HLN factor sqrt((n + 1 - 2h + h(h-1)/n) / n) is the
+    small-sample correction; the statistic is referred to Student t_{n-1}.
+    The rectangular estimate is not guaranteed positive: if V <= 0 the Bartlett
+    estimate with the same truncation is used and the kernel is reported as
+    "bartlett_fallback". Output: (statistic, two-sided p-value, kernel).
+    """
+    arr = np.asarray(diff, dtype=float)
+    n = len(arr)
+    if n < 3:
+        return 0.0, 1.0, "degenerate"
+    q = max(0, min(int(lag_q), n - 2))
+    gam = _autocovariances(arr, q)
+    if gam[0] <= 1e-18:
+        return 0.0, 1.0, "degenerate"
+    kernel = "rectangular"
+    v_lr = float(gam[0] + 2.0 * np.sum(gam[1:]))
+    if v_lr <= 0.0:
+        weights = 1.0 - np.arange(1, q + 1, dtype=float) / float(q + 1)
+        v_lr = float(gam[0] + 2.0 * np.sum(weights * gam[1:]))
+        kernel = "bartlett_fallback"
+    dm_raw = float(np.mean(arr)) / math.sqrt(v_lr / n)
     h_eff = q + 1
-    hln_num = max(m + 1 - 2 * h_eff + (h_eff * (h_eff - 1)) / float(m), 1e-12)
-    hln_scale = math.sqrt(hln_num / float(m))
-    dm_stat = float(hln_scale * dm_raw)
-    p_val = float(2.0 * stats.t.sf(abs(dm_stat), df=m - 1))
-    return dm_stat, p_val
+    hln_num = max(n + 1 - 2 * h_eff + (h_eff * (h_eff - 1)) / float(n), 1e-12)
+    dm_stat = float(math.sqrt(hln_num / float(n)) * dm_raw)
+    p_val = float(2.0 * stats.t.sf(abs(dm_stat), df=n - 1))
+    return dm_stat, p_val, kernel
+
+
+def bartlett_bandwidth(n_origins: int, lag_q: int) -> int:
+    """Sensitivity bandwidth q + floor(4 (K/100)^(2/9)) for the Bartlett kernel."""
+    return int(lag_q) + int(math.floor(4.0 * (float(n_origins) / 100.0) ** (2.0 / 9.0)))
+
+
+def bartlett_dm_sensitivity(diff: np.ndarray, lag_q: int) -> tuple[float, float, int]:
+    """Diebold-Mariano sensitivity test with a wider Bartlett (Newey-West) window.
+
+    Dependence beyond the nominal order q (observed in the differentials) is
+    allowed for by the bandwidth ``bartlett_bandwidth(n, q)``; no HLN factor is
+    applied (it belongs to the rectangular estimator) and the statistic is
+    referred to Student t_{n-1}. Output: (statistic, two-sided p-value, bandwidth).
+    """
+    arr = np.asarray(diff, dtype=float)
+    n = len(arr)
+    if n < 3:
+        return 0.0, 1.0, 0
+    bw = max(0, min(bartlett_bandwidth(n, lag_q), n - 2))
+    gam = _autocovariances(arr, bw)
+    if gam[0] <= 1e-18:
+        return 0.0, 1.0, bw
+    weights = 1.0 - np.arange(1, bw + 1, dtype=float) / float(bw + 1)
+    v_lr = float(gam[0] + 2.0 * np.sum(weights * gam[1:]))
+    if v_lr <= 0.0:  # cannot occur for the Bartlett kernel; kept as a guard
+        return 0.0, 1.0, bw
+    stat = float(np.mean(arr)) / math.sqrt(v_lr / n)
+    return float(stat), float(2.0 * stats.t.sf(abs(stat), df=n - 1)), bw
 
 
 def safe_wilcoxon(diff: np.ndarray) -> tuple[float, float]:
-    """Two-sided Wilcoxon signed-rank test handling zero differences safely."""
+    """Two-sided Wilcoxon signed-rank test handling zero differences safely.
+
+    Descriptive only: the test assumes independent differentials, which
+    overlapping multi-step forecast losses are not.
+    """
     arr = np.asarray(diff, dtype=float)
     if len(arr) == 0 or np.allclose(arr, 0.0, rtol=0.0, atol=1e-15):
         return 0.0, 1.0
@@ -1094,25 +1305,67 @@ def safe_wilcoxon(diff: np.ndarray) -> tuple[float, float]:
     return float(res.statistic), float(res.pvalue)
 
 
+def holm_adjust(pvals: np.ndarray) -> np.ndarray:
+    """Holm (1979) step-down adjusted p-values (family-wise error control)."""
+    p = np.asarray(pvals, dtype=float)
+    m = len(p)
+    order = np.argsort(p, kind="stable")
+    adj = np.empty(m, dtype=float)
+    running = 0.0
+    for rank, idx in enumerate(order):
+        running = max(running, min(1.0, float(m - rank) * float(p[idx])))
+        adj[idx] = running
+    return adj
+
+
+def lag1_autocorrelation(diff: np.ndarray) -> float:
+    gam = _autocovariances(diff, 1)
+    return float(gam[1] / gam[0]) if gam[0] > 1e-18 else 0.0
+
+
+# (reference model, comparator); differentials are comparator loss minus reference loss.
 PAIRED_COMPARISONS: list[tuple[str, str]] = [
-    ("dynasir_stick_default", "arima"),
-    ("dynasir_stick_default", "static_sird"),
-    ("dynasir_stick_default", "naive"),
-    ("dynasir_stick_default", "linear_trend"),
-    ("dynasir_stick_default", "dynasir_stock_default"),
-    ("dynasir_stick_tuned", "dynasir_stick_default"),
     ("dynasir_stick_tuned", "arima"),
     ("dynasir_stick_tuned", "static_sird"),
-    ("dynasir_stick_tuned", "naive"),
+    ("dynasir_stick_tuned", "linear_trend"),
+    ("dynasir_stick_tuned", "dynasir_stock_tuned"),
+    ("dynasir_stick_tuned", "dynasir_stick_default"),
+    ("dynasir_stick_default", "dynasir_stock_default"),
+    ("dynasir_stick_default", "arima"),
+    ("dynasir_stick_default", "static_sird"),
+    ("dynasir_stick_default", "linear_trend"),
+    ("dynasir_stick_tuned", "arma_levels"),
+    ("dynasir_stock_tuned", "dynasir_stock_default"),
     ("dynasir_stock_default", "arima"),
     ("dynasir_stock_default", "static_sird"),
-    ("dynasir_stock_default", "naive"),
     ("dynasir_stock_default", "linear_trend"),
 ]
 
+# Primary family (fixed in code, not pre-registered) for Holm adjustment: the six comparisons that
+# carry the manuscript's claims, on the three Table 2 panels and both sMAPE
+# outcomes (36 tests). Everything else in the CSV is exploratory. Comparisons
+# with cumulative persistence are omitted: its sMAPE is 200% by construction.
+PRIMARY_COMPARISONS: list[tuple[str, str]] = PAIRED_COMPARISONS[:6]
+PRIMARY_PANELS: list[tuple[str, str]] = [
+    ("daily_verified", "smooth"),
+    ("weekly_2020_2026", "smooth"),
+    ("weekly_2020_2026", "raw"),
+]
+PRIMARY_METRICS: tuple[str, ...] = ("smape_cases", "smape_deaths")
+
 
 def compute_paired_tests(per_origin_df: pd.DataFrame) -> pd.DataFrame:
-    """Compute paired differences (comparator - ref), CIs, Wilcoxon, and HAC-DM."""
+    """Paired across-origin comparisons (comparator minus reference).
+
+    Per row: mean and median differential, moving-block bootstrap 95% interval
+    (block length ``default_block_length(K)``), strict win rate (share of
+    origins with comparator loss > reference loss; ties are reported separately
+    and count for neither model), HLN-modified DM test (rectangular kernel at
+    the overlap order q), a wider-window Bartlett sensitivity p-value, the
+    descriptive Wilcoxon signed-rank p-value, and the lag-1 autocorrelation of
+    the differentials. ``dm_p_holm`` is the Holm-adjusted HLN-DM p-value within
+    the primary family (NaN for exploratory rows).
+    """
     rows: list[dict[str, object]] = []
     metrics = ("smape_cases", "smape_deaths", "mae_cases", "mae_deaths")
 
@@ -1138,11 +1391,16 @@ def compute_paired_tests(per_origin_df: pd.DataFrame) -> pd.DataFrame:
                         comp_df[metric].to_numpy(dtype=float)
                         - ref_df[metric].to_numpy(dtype=float)
                     )
-                    ci_lo, ci_hi = moving_block_bootstrap_ci(
-                        diff, block_len=spec.block_boot_len
-                    )
+                    block_len = default_block_length(len(diff))
+                    ci_lo, ci_hi = moving_block_bootstrap_ci(diff, block_len=block_len)
                     w_stat, w_p = safe_wilcoxon(diff)
-                    dm_stat, dm_p = bartlett_hac_dm_test(diff, lag_q=spec.overlap_lag_q)
+                    dm_stat, dm_p, dm_kernel = hln_dm_test(diff, lag_q=spec.overlap_lag_q)
+                    _, bart_p, bart_bw = bartlett_dm_sensitivity(diff, lag_q=spec.overlap_lag_q)
+                    is_primary = bool(
+                        (ref_key, comp_key) in PRIMARY_COMPARISONS
+                        and (cad_id, target_type) in PRIMARY_PANELS
+                        and metric in PRIMARY_METRICS
+                    )
                     rows.append(
                         {
                             "cadence": cad_id,
@@ -1153,15 +1411,186 @@ def compute_paired_tests(per_origin_df: pd.DataFrame) -> pd.DataFrame:
                             "n_origins": int(len(diff)),
                             "mean_diff": float(np.mean(diff)),
                             "median_diff": float(np.median(diff)),
+                            "block_len": int(block_len),
                             "ci95_lo": ci_lo,
                             "ci95_hi": ci_hi,
                             "win_rate_pct": float(np.mean(diff > 0.0) * 100.0),
-                            "wilcoxon_stat": w_stat,
-                            "wilcoxon_p": w_p,
+                            "tie_rate_pct": float(np.mean(diff == 0.0) * 100.0),
+                            "lag1_autocorr": lag1_autocorrelation(diff),
+                            "dm_lag_q": int(spec.overlap_lag_q),
+                            "dm_kernel": dm_kernel,
                             "dm_stat": dm_stat,
                             "dm_p": dm_p,
+                            "is_primary": is_primary,
+                            "dm_p_holm": np.nan,
+                            "bartlett_bandwidth": int(bart_bw),
+                            "dm_p_bartlett": bart_p,
+                            "wilcoxon_stat": w_stat,
+                            "wilcoxon_p": w_p,
                         }
                     )
+    out = pd.DataFrame(rows)
+    prim = out["is_primary"].to_numpy(dtype=bool)
+    out.loc[prim, "dm_p_holm"] = holm_adjust(out.loc[prim, "dm_p"].to_numpy(dtype=float))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Run diagnostics (single-sourced caveats for the manuscript)
+# ---------------------------------------------------------------------------
+
+DIAG_MODELS: tuple[str, ...] = (
+    "dynasir_stick_tuned",
+    "dynasir_stick_default",
+    "dynasir_stock_default",
+    "dynasir_stock_tuned",
+    "arima",
+    "static_sird",
+    "linear_trend",
+)
+
+
+def _smoothed_targets_at(
+    spec: CadenceSpec, raw_df: pd.DataFrame, t0: pd.Timestamp
+) -> tuple[np.ndarray, np.ndarray]:
+    """Canonical causally smoothed incident targets for horizons 1..H after t0."""
+    df_ref = preprocess_data(raw_df, window=spec.w_ref, frequency=spec.freq)
+    loc0 = int(df_ref.index.get_loc(pd.Timestamp(t0)))
+    obs_c = _backward_increments(
+        df_ref["C"].iloc[loc0 + 1 : loc0 + 1 + spec.horizon].to_numpy(dtype=float),
+        float(df_ref["C"].iloc[loc0]),
+    )
+    obs_d = _backward_increments(
+        df_ref["D"].iloc[loc0 + 1 : loc0 + 1 + spec.horizon].to_numpy(dtype=float),
+        float(df_ref["D"].iloc[loc0]),
+    )
+    return obs_c, obs_d
+
+
+def compute_diagnostics(val_grid_df: pd.DataFrame, per_origin_df: pd.DataFrame) -> pd.DataFrame:
+    """Long-format (cadence, key, value, text) diagnostics behind the caveats.
+
+    Covers: provenance (platform and library versions), how often the AIC lag
+    equals its bound, VAR fallback and optimizer-convergence counts, the
+    concentration of mean MAE in single origins, and the origin that dominates
+    the validation-tuned stock death error (with the raw reporting increment on
+    that day and the same-origin error of stick-breaking under the tuned-stock
+    hyperparameters).
+    """
+    import scipy as _scipy
+    import statsmodels as _statsmodels
+
+    rows: list[dict[str, object]] = []
+
+    def add(cad: str, key: str, value: float = np.nan, text: str = "") -> None:
+        rows.append({"cadence": cad, "key": key, "value": float(value), "text": str(text)})
+
+    add("all", "platform", text=f"{platform.system()} {platform.machine()}")
+    add("all", "python_version", text=platform.python_version())
+    add("all", "numpy_version", text=np.__version__)
+    add("all", "pandas_version", text=pd.__version__)
+    add("all", "scipy_version", text=_scipy.__version__)
+    add("all", "statsmodels_version", text=_statsmodels.__version__)
+    add("all", "bootstrap_reps", BOOTSTRAP_REPS)
+    add("all", "primary_family_size", len(PRIMARY_COMPARISONS) * len(PRIMARY_PANELS) * len(PRIMARY_METRICS))
+
+    for cad_id, spec in CADENCE_CONFIGS.items():
+        sub = per_origin_df[
+            (per_origin_df["cadence"] == cad_id) & (per_origin_df["target_type"] == "smooth")
+        ]
+        n_origins = int(sub["origin_idx"].nunique())
+        add(cad_id, "n_test_origins", n_origins)
+        add(cad_id, "bootstrap_block_len", default_block_length(n_origins))
+        add(cad_id, "dm_lag_q", spec.overlap_lag_q)
+        add(cad_id, "bartlett_bandwidth", bartlett_bandwidth(n_origins, spec.overlap_lag_q))
+
+        dyn = sub[sub["model_key"].isin(list(DYNASIR_VARIANTS))]
+        at_bound = dyn["selected_var_lag"].astype(float) == dyn["var_lag_bound"].astype(float)
+        add(cad_id, "aic_lag_at_bound_share_pct", float(at_bound.mean() * 100.0))
+        add(cad_id, "aic_lag_fits", int(len(dyn)))
+        add(cad_id, "var_fallback_fits", int((dyn["var_path"] != "full_var").sum()))
+
+        ar = sub[sub["model_key"] == "arima"]
+        add(
+            cad_id,
+            "arima_nonconverged_candidates",
+            float(ar["arima_nonconverged_candidates"].astype(float).sum()),
+        )
+        add(
+            cad_id,
+            "arima_candidates",
+            int(len(ar)) * 2 * (ARIMA_LOGDIFF_MAX_ORDER + 1) ** 2,
+        )
+        rw = (ar["arima_order_cases"] == "0-1-0").sum() + (ar["arima_order_deaths"] == "0-1-0").sum()
+        add(cad_id, "arima_random_walk_selected", int(rw))
+        st = sub[sub["model_key"] == "static_sird"]
+        add(cad_id, "static_sird_de_not_converged", int((~st["de_success"].astype(bool)).sum()))
+
+        # Concentration of the mean absolute error in a single origin.
+        for metric, mtag in (("mae_cases", "case"), ("mae_deaths", "death")):
+            shares: list[float] = []
+            dates: list[str] = []
+            for mk in DIAG_MODELS:
+                grp = sub[sub["model_key"] == mk].sort_values("origin_idx")
+                vals = grp[metric].to_numpy(dtype=float)
+                i_top = int(np.argmax(vals))
+                share = float(vals[i_top] / vals.sum() * 100.0) if vals.sum() > 0 else 0.0
+                add(cad_id, f"{mtag}_mae_top_origin_share_pct__{mk}", share, str(grp["t_stop"].iloc[i_top]))
+                shares.append(share)
+                dates.append(str(grp["t_stop"].iloc[i_top]))
+            modal = max(sorted(set(dates)), key=dates.count)
+            add(cad_id, f"{mtag}_mae_top_origin_share_min_pct", min(shares))
+            add(cad_id, f"{mtag}_mae_top_origin_share_max_pct", max(shares))
+            add(cad_id, f"{mtag}_mae_top_origin_modal", dates.count(modal), modal)
+
+        # The origin that dominates the validation-tuned stock death error.
+        stock = sub[sub["model_key"] == "dynasir_stock_tuned"].sort_values("origin_idx")
+        vals = stock["mae_deaths"].to_numpy(dtype=float)
+        i_top = int(np.argmax(vals))
+        t_top = pd.Timestamp(str(stock["t_stop"].iloc[i_top]))
+        top_idx = int(stock["origin_idx"].iloc[i_top])
+        add(cad_id, "stock_tuned_top_death_origin_mae", float(vals[i_top]), t_top.strftime("%Y-%m-%d"))
+        add(cad_id, "stock_tuned_top_death_origin_share_pct", float(vals[i_top] / vals.sum() * 100.0))
+        for mk in DIAG_MODELS:
+            grp = sub[sub["model_key"] == mk]
+            rest = grp.loc[grp["origin_idx"] != top_idx, "mae_deaths"].to_numpy(dtype=float)
+            at = grp.loc[grp["origin_idx"] == top_idx, "mae_deaths"].to_numpy(dtype=float)
+            add(cad_id, f"death_mae_mean_excl_stock_top__{mk}", float(np.mean(rest)))
+            add(cad_id, f"death_mae_at_stock_top__{mk}", float(at[0]))
+
+        raw_df = load_frozen_owid(
+            iso_code=spec.iso_code,
+            cadence=spec.loader_cadence,
+            end_date=spec.end_date,
+            verify=True,
+        )
+        d_inc = raw_df["D"].astype(float).diff()
+        loc_top = int(raw_df.index.get_loc(t_top))
+        add(cad_id, "stock_top_origin_raw_death_increment", float(d_inc.iloc[loc_top]))
+        add(
+            cad_id,
+            "stock_top_origin_prev28_raw_death_increment_median",
+            float(np.median(d_inc.iloc[max(1, loc_top - 28) : loc_top].to_numpy(dtype=float))),
+        )
+
+        v_sub = val_grid_df[val_grid_df["cadence"] == cad_id]
+        sel = v_sub[
+            (v_sub["variant"] == "stock_indep_logit") & (v_sub["is_selected"].astype(bool))
+        ].iloc[0]
+        w_stock, ml_stock = int(sel["window"]), int(sel["max_lag"])
+        raw_tr = truncate_raw(raw_df, t_top)
+        df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, "stickbreaking_log_alpha", w_stock)
+        _, _, _, pred_d, _ = forecast_var_from_stage1(
+            df_tr, fit_df, spec, "stickbreaking_log_alpha", ml_stock
+        )
+        _, obs_d = _smoothed_targets_at(spec, raw_df, t_top)
+        add(
+            cad_id,
+            "stick_at_stock_tuned_params_death_mae_at_stock_top",
+            float(np.mean(np.abs(obs_d - pred_d))),
+            f"w={w_stock},max_lag={ml_stock}",
+        )
+
     return pd.DataFrame(rows)
 
 
@@ -1170,135 +1599,130 @@ def compute_paired_tests(per_origin_df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
+SHORT_MODEL_LABELS: dict[str, str] = {
+    "dynasir_stick_tuned": "Stick-break (tuned)",
+    "dynasir_stick_default": "Stick-break (default)",
+    "dynasir_stock_default": "Stock (default)",
+    "dynasir_stock_tuned": "Stock (tuned)",
+    "arima": "ARIMA (log, d=1)",
+    "arma_levels": "ARMA on levels",
+    "static_sird": "Static SIRD",
+    "naive": "Cumulative persistence",
+    "linear_trend": "Linear trend",
+}
+
+
+def _n_test_origins(per_origin_df: pd.DataFrame, cad_id: str) -> int:
+    return int(per_origin_df.loc[per_origin_df["cadence"] == cad_id, "origin_idx"].nunique())
+
+
 def plot_rolling_origin_evaluation(
     per_origin_df: pd.DataFrame,
     horizon_df: pd.DataFrame,
     out_path: Path = FIG_PATH,
 ) -> None:
-    """Render 2x2 Supplementary Fig. S9 covering horizon curves and origin distributions."""
+    """Render 2x2 Supplementary Fig. S9: horizon curves and origin distributions.
+
+    Panels (a)-(b) plot the mean of case and death sMAPE by horizon step;
+    cumulative persistence (200% by construction) is omitted from the curves
+    and drawn as a reference line in the box panels. Titles are derived from
+    the data (number of origins), not hard-coded.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig, axes = plt.subplots(2, 2, figsize=(15.5, 10.5))
+    k_daily = _n_test_origins(per_origin_df, "daily_verified")
+    k_weekly = _n_test_origins(per_origin_df, "weekly_2020_2026")
+    fig, axes = plt.subplots(2, 2, figsize=(15.5, 11.5))
     fig.suptitle(
-        "Dual-Cadence Leak-Free Rolling-Origin Evaluation Across Held-Out Horizons",
+        "Dual-Cadence Expanding-Window Rolling-Origin Evaluation on Held-Out Origins",
         fontsize=14,
         fontweight="bold",
-        y=0.98,
+        y=0.985,
     )
 
     curve_cfg = [
-        ("dynasir_stick_tuned", "Stick-break (val-tuned)", "#1D4ED8", "-", "o"),
-        ("dynasir_stick_default", "Stick-break (default)", "#0284C7", "--", "s"),
-        ("dynasir_stock_default", "Stock dynasir (default)", "#059669", "-.", "^"),
-        ("arima", "ARIMA Incidence", "#D97706", ":", "D"),
-        ("static_sird", "Static SIRD", "#7C3AED", "-", "v"),
-        ("naive", "Naive Persistence", "#64748B", "--", "x"),
+        ("dynasir_stick_tuned", "#1D4ED8", "-", "o"),
+        ("dynasir_stick_default", "#0284C7", "--", "s"),
+        ("dynasir_stock_default", "#059669", "-.", "^"),
+        ("arima", "#D97706", ":", "D"),
+        ("static_sird", "#7C3AED", "-", "v"),
+        ("linear_trend", "#DC2626", "--", "x"),
     ]
 
-    # Panel (a): Daily Verified Horizon Curve (Cases solid vs Deaths faded/annotated or two lines per panel -> clean Cases/Deaths mean)
-    ax_a = axes[0, 0]
-    d_hz = horizon_df[
-        (horizon_df["cadence"] == "daily_verified") & (horizon_df["target_type"] == "smooth")
-    ]
-    for mkey, lbl, col, ls, mk in curve_cfg:
-        sub = d_hz[d_hz["model_key"] == mkey].sort_values("horizon_step")
-        mean_sm = 0.5 * (sub["mean_smape_cases"].to_numpy() + sub["mean_smape_deaths"].to_numpy())
-        ax_a.plot(
-            sub["horizon_step"],
-            mean_sm,
-            color=col,
-            linestyle=ls,
-            marker=mk,
-            markersize=4.5,
-            linewidth=2.0,
-            label=lbl,
-        )
-    ax_a.set_title("(a) Verified Daily (33 origins): Mean Incident sMAPE by Horizon", fontsize=11.5, fontweight="bold")
-    ax_a.set_xlabel("Forecast horizon h (days)", fontsize=10.5)
-    ax_a.set_ylabel("Mean Case/Death sMAPE (%)", fontsize=10.5)
-    ax_a.set_xticks(range(1, 15))
-    ax_a.set_ylim(0, 210)
-    ax_a.grid(True, alpha=0.3)
-    ax_a.legend(loc="upper left", fontsize=8.3, ncol=2)
+    def _mean_curve(hz: pd.DataFrame, mkey: str) -> tuple[np.ndarray, np.ndarray]:
+        sub = hz[hz["model_key"] == mkey].sort_values("horizon_step")
+        y = 0.5 * (sub["mean_smape_cases"].to_numpy() + sub["mean_smape_deaths"].to_numpy())
+        return sub["horizon_step"].to_numpy(), y
 
-    # Panel (b): Native Weekly Horizon Curve (both smoothed and raw OWID annotated cleanly)
-    ax_b = axes[0, 1]
-    w_hz_sm = horizon_df[
-        (horizon_df["cadence"] == "weekly_2020_2026") & (horizon_df["target_type"] == "smooth")
-    ]
-    w_hz_rw = horizon_df[
-        (horizon_df["cadence"] == "weekly_2020_2026") & (horizon_df["target_type"] == "raw")
-    ]
-    for mkey, lbl, col, ls, mk in curve_cfg:
-        sub_s = w_hz_sm[w_hz_sm["model_key"] == mkey].sort_values("horizon_step")
-        sm_mean = 0.5 * (sub_s["mean_smape_cases"].to_numpy() + sub_s["mean_smape_deaths"].to_numpy())
-        ax_b.plot(
-            sub_s["horizon_step"],
-            sm_mean,
-            color=col,
-            linestyle=ls,
-            marker=mk,
-            markersize=5.5,
-            linewidth=2.0,
-            label=f"{lbl} (smooth)",
-        )
-    # Overlay stick-break tuned raw target for reference
-    sub_rw_tuned = w_hz_rw[w_hz_rw["model_key"] == "dynasir_stick_tuned"].sort_values("horizon_step")
-    rw_mean = 0.5 * (sub_rw_tuned["mean_smape_cases"].to_numpy() + sub_rw_tuned["mean_smape_deaths"].to_numpy())
-    ax_b.plot(
-        sub_rw_tuned["horizon_step"],
-        rw_mean,
-        color="#1E3A8A",
-        linestyle=":",
-        marker="*",
-        markersize=7.0,
-        linewidth=2.0,
-        label="Stick-break (val-tuned, raw target)",
+    def _draw_curves(ax, cad_id: str, title: str, xlabel: str, xticks: list[int]) -> None:
+        hz_sm = horizon_df[
+            (horizon_df["cadence"] == cad_id) & (horizon_df["target_type"] == "smooth")
+        ]
+        hz_rw = horizon_df[
+            (horizon_df["cadence"] == cad_id) & (horizon_df["target_type"] == "raw")
+        ]
+        for mkey, col, ls, mk in curve_cfg:
+            x, y = _mean_curve(hz_sm, mkey)
+            ax.plot(x, y, color=col, linestyle=ls, marker=mk, markersize=4.5,
+                    linewidth=1.9, label=SHORT_MODEL_LABELS[mkey])
+        x, y = _mean_curve(hz_rw, "dynasir_stick_tuned")
+        ax.plot(x, y, color="#0F172A", linestyle=":", marker="*", markersize=6.5,
+                linewidth=1.6, label="Stick-break (tuned), raw target")
+        ax.set_title(title, fontsize=11.5, fontweight="bold")
+        ax.set_xlabel(xlabel, fontsize=10.5)
+        ax.set_ylabel("Mean of case and death sMAPE (%)", fontsize=10.5)
+        ax.set_xticks(xticks)
+        ax.set_yscale("log")
+        ax.yaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+        ax.yaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+        ax.set_yticks([2, 5, 10, 20, 50, 100, 200])
+        ax.set_ylim(1.5, 210)
+        ax.grid(True, which="major", alpha=0.3)
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), fontsize=8.5, ncol=4,
+                  frameon=False)
+
+    _draw_curves(
+        axes[0, 0],
+        "daily_verified",
+        f"(a) Verified daily (K = {k_daily} origins): sMAPE by horizon, smoothed target",
+        "Forecast horizon h (days)",
+        list(range(1, CADENCE_CONFIGS["daily_verified"].horizon + 1)),
     )
-    ax_b.set_title("(b) Native Weekly (63 origins): Mean Incident sMAPE by Horizon", fontsize=11.5, fontweight="bold")
-    ax_b.set_xlabel("Forecast horizon h (weeks)", fontsize=10.5)
-    ax_b.set_ylabel("Mean Case/Death sMAPE (%)", fontsize=10.5)
-    ax_b.set_xticks([1, 2, 3, 4])
-    ax_b.set_ylim(0, 210)
-    ax_b.grid(True, alpha=0.3)
-    ax_b.legend(loc="upper left", fontsize=8.0, ncol=1)
+    _draw_curves(
+        axes[0, 1],
+        "weekly_2020_2026",
+        f"(b) Native weekly (K = {k_weekly} origins): sMAPE by horizon, smoothed target",
+        "Forecast horizon h (weeks)",
+        list(range(1, CADENCE_CONFIGS["weekly_2020_2026"].horizon + 1)),
+    )
 
     box_order = [
-        ("dynasir_stick_tuned", "Stick\n(tuned)", "#93C5FD"),
-        ("dynasir_stick_default", "Stick\n(def.)", "#BAE6FD"),
-        ("dynasir_stock_default", "Stock\n(def.)", "#A7F3D0"),
-        ("dynasir_stock_tuned", "Stock\n(tuned)", "#D1FAE5"),
-        ("arima", "ARIMA", "#FDE68A"),
-        ("static_sird", "Static\nSIRD", "#DDD6FE"),
-        ("linear_trend", "Linear\nTrend", "#FECACA"),
+        ("dynasir_stick_tuned", "Stick\n(tuned)"),
+        ("dynasir_stick_default", "Stick\n(def.)"),
+        ("dynasir_stock_tuned", "Stock\n(tuned)"),
+        ("dynasir_stock_default", "Stock\n(def.)"),
+        ("arima", "ARIMA\n(log, d=1)"),
+        ("static_sird", "Static\nSIRD"),
+        ("linear_trend", "Linear\ntrend"),
     ]
 
     def _draw_boxpanel(ax, sub_df: pd.DataFrame, title: str) -> None:
+        from matplotlib.patches import Patch
+
         positions = np.arange(len(box_order))
         w_off = 0.18
         data_c = [
             sub_df.loc[sub_df["model_key"] == k, "smape_cases"].to_numpy(dtype=float)
-            for k, _, _ in box_order
+            for k, _ in box_order
         ]
         data_d = [
             sub_df.loc[sub_df["model_key"] == k, "smape_deaths"].to_numpy(dtype=float)
-            for k, _, _ in box_order
+            for k, _ in box_order
         ]
-        bp_c = ax.boxplot(
-            data_c,
-            positions=positions - w_off,
-            widths=0.32,
-            patch_artist=True,
-            showfliers=True,
-            flierprops={"marker": ".", "markersize": 3.5, "alpha": 0.55},
-        )
-        bp_d = ax.boxplot(
-            data_d,
-            positions=positions + w_off,
-            widths=0.32,
-            patch_artist=True,
-            showfliers=True,
-            flierprops={"marker": ".", "markersize": 3.5, "alpha": 0.55},
-        )
+        flier = {"marker": ".", "markersize": 3.5, "alpha": 0.55}
+        bp_c = ax.boxplot(data_c, positions=positions - w_off, widths=0.32,
+                          patch_artist=True, showfliers=True, flierprops=flier)
+        bp_d = ax.boxplot(data_d, positions=positions + w_off, widths=0.32,
+                          patch_artist=True, showfliers=True, flierprops=flier)
         for patch in bp_c["boxes"]:
             patch.set_facecolor("#2563EB")
             patch.set_alpha(0.65)
@@ -1309,45 +1733,42 @@ def plot_rolling_origin_evaluation(
             med.set_color("#0F172A")
             med.set_linewidth(1.5)
 
-        ax.axhline(200.0, color="#64748B", linestyle="--", linewidth=1.1, label="Naive Persistence (200%)")
+        ref_line = ax.axhline(200.0, color="#64748B", linestyle="--", linewidth=1.1)
         ax.set_xticks(positions)
-        ax.set_xticklabels([lbl for _, lbl, _ in box_order], fontsize=8.8)
+        ax.set_xticklabels([lbl for _, lbl in box_order], fontsize=8.8)
         ax.set_ylim(-4, 212)
         ax.set_ylabel("Origin-level incident sMAPE (%)", fontsize=10.5)
         ax.set_title(title, fontsize=11.5, fontweight="bold")
         ax.grid(True, axis="y", alpha=0.3)
-
-        from matplotlib.patches import Patch
-
         handles = [
-            Patch(facecolor="#2563EB", alpha=0.65, label="New Cases sMAPE"),
-            Patch(facecolor="#DC2626", alpha=0.60, label="New Deaths sMAPE"),
-            ax.lines[-1],
+            Patch(facecolor="#2563EB", alpha=0.65, label="New cases sMAPE"),
+            Patch(facecolor="#DC2626", alpha=0.60, label="New deaths sMAPE"),
+            ref_line,
         ]
-        ax.legend(handles=handles, loc="upper left", fontsize=8.5)
+        labels = ["New cases sMAPE", "New deaths sMAPE",
+                  "Cumulative persistence (200% by construction)"]
+        ax.legend(handles, labels, loc="upper center", bbox_to_anchor=(0.5, -0.11),
+                  fontsize=8.5, ncol=3, frameon=False)
 
-    # Panel (c): Verified Daily origin distribution (smoothed target)
     _draw_boxpanel(
         axes[1, 0],
         per_origin_df[
             (per_origin_df["cadence"] == "daily_verified")
             & (per_origin_df["target_type"] == "smooth")
         ],
-        "(c) Verified Daily Origin Distribution (33 origins, Smoothed Target)",
+        f"(c) Verified daily origin distribution (K = {k_daily}, smoothed target)",
     )
-
-    # Panel (d): Native Weekly origin distribution (raw OWID target)
     _draw_boxpanel(
         axes[1, 1],
         per_origin_df[
             (per_origin_df["cadence"] == "weekly_2020_2026")
             & (per_origin_df["target_type"] == "raw")
         ],
-        "(d) Native Weekly Origin Distribution (63 origins, Raw OWID Target)",
+        f"(d) Native weekly origin distribution (K = {k_weekly}, raw OWID target)",
     )
 
-    plt.tight_layout(rect=[0, 0.01, 1, 0.95])
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.tight_layout(rect=[0, 0.01, 1, 0.96], h_pad=2.5)
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", metadata={"Software": None})
     plt.close(fig)
 
 
@@ -1367,11 +1788,22 @@ def _fmt_p(p: float) -> str:
     return f"{pv:.3f}"
 
 
-def _fmt_p_prose(p: float) -> str:
+def _fmt_p_prose(p: float, sub: str = "") -> str:
     pv = float(p)
+    sym = f"p_{{\\text{{{sub}}}}}" if sub else "p"
     if pv < 0.001:
-        return "$p < 0.001$"
-    return f"$p = {pv:.3f}$"
+        return f"${sym} < 0.001$"
+    return f"${sym} = {pv:.3f}$"
+
+
+def _fmt_ci(lo: float, hi: float) -> str:
+    """Interval with one decimal, or two when a bound would print as 0.0."""
+    dec = 2 if min(abs(float(lo)), abs(float(hi))) < 0.05 else 1
+    return f"[{float(lo):.{dec}f}, {float(hi):.{dec}f}]"
+
+
+def _tex_escape(text: str) -> str:
+    return str(text).replace("_", r"\_").replace("%", r"\%").replace("&", r"\&")
 
 
 def render_rolling_origin_latex(
@@ -1380,48 +1812,56 @@ def render_rolling_origin_latex(
     summary_df: pd.DataFrame,
     horizon_df: pd.DataFrame,
     paired_df: pd.DataFrame,
+    diag_df: pd.DataFrame,
 ) -> str:
-    """Render deterministic LaTeX macros and tables from rolling-origin CSVs."""
+    """Render deterministic LaTeX macros and tables from the rolling-origin frames."""
     sum_idx = summary_df.set_index(["cadence", "target_type", "model_key"])
     pair_idx = paired_df.set_index(["cadence", "target_type", "ref_model", "comp_model", "metric"])
     hz_idx = horizon_df.set_index(["cadence", "target_type", "model_key", "horizon_step"])
+    diag_idx = diag_df.set_index(["cadence", "key"])
+
+    def dval(cad: str, key: str) -> float:
+        return float(diag_idx.loc[(cad, key), "value"])
+
+    def dtext(cad: str, key: str) -> str:
+        return str(diag_idx.loc[(cad, key), "text"])
 
     lines: list[str] = [
         "% Auto-generated by src/scripts/rolling_origin_benchmark.py; do not edit manually.",
     ]
 
+    def macro(name: str, body: str) -> None:
+        lines.append(f"\\newcommand{{\\{name}}}{{{body}}}")
+
+    cad_tags = (("daily_verified", "Daily"), ("weekly_2020_2026", "Weekly"))
+
     # Split metadata macros
-    for cad_id, prefix in (("daily_verified", "Daily"), ("weekly_2020_2026", "Weekly")):
+    for cad_id, prefix in cad_tags:
         spec = CADENCE_CONFIGS[cad_id]
         v_sub = val_grid_df[val_grid_df["cadence"] == cad_id]
         t_sub = summary_df[(summary_df["cadence"] == cad_id) & (summary_df["target_type"] == "smooth")]
         n_val = int(v_sub["n_val_origins"].iloc[0])
         n_test = int(t_sub["n_origins"].iloc[0])
-        lines.extend(
-            [
-                f"\\newcommand{{\\Roll{prefix}ValOrigins}}{{{n_val}}}",
-                f"\\newcommand{{\\Roll{prefix}TestOrigins}}{{{n_test}}}",
-                f"\\newcommand{{\\Roll{prefix}HorizonSteps}}{{{spec.horizon}}}",
-                f"\\newcommand{{\\Roll{prefix}TotalSteps}}{{{n_test * spec.horizon}}}",
-                f"\\newcommand{{\\Roll{prefix}ValFirstOrigin}}{{{v_sub['val_start'].iloc[0]}}}",
-                f"\\newcommand{{\\Roll{prefix}ValLastOrigin}}{{{v_sub['val_end'].iloc[0]}}}",
-                f"\\newcommand{{\\Roll{prefix}TestFirstOrigin}}{{{t_sub['first_origin'].iloc[0]}}}",
-                f"\\newcommand{{\\Roll{prefix}TestLastOrigin}}{{{t_sub['last_origin'].iloc[0]}}}",
-            ]
-        )
+        macro(f"Roll{prefix}ValOrigins", str(n_val))
+        macro(f"Roll{prefix}TestOrigins", str(n_test))
+        macro(f"Roll{prefix}HorizonSteps", str(spec.horizon))
+        macro(f"Roll{prefix}TotalSteps", str(n_test * spec.horizon))
+        macro(f"Roll{prefix}ValFirstOrigin", str(v_sub["val_start"].iloc[0]))
+        macro(f"Roll{prefix}ValLastOrigin", str(v_sub["val_end"].iloc[0]))
+        macro(f"Roll{prefix}TestFirstOrigin", str(t_sub["first_origin"].iloc[0]))
+        macro(f"Roll{prefix}TestLastOrigin", str(t_sub["last_origin"].iloc[0]))
         for variant, vtag in (("stickbreaking_log_alpha", "Stick"), ("stock_indep_logit", "Stock")):
-            sel_row = v_sub[(v_sub["variant"] == variant) & (v_sub["is_selected"].astype(bool))].iloc[0]
-            def_row = v_sub[(v_sub["variant"] == variant) & (v_sub["is_default"].astype(bool))].iloc[0]
-            lines.extend(
-                [
-                    f"\\newcommand{{\\Roll{prefix}{vtag}TunedW}}{{{int(sel_row['window'])}}}",
-                    f"\\newcommand{{\\Roll{prefix}{vtag}TunedLag}}{{{int(sel_row['max_lag'])}}}",
-                    f"\\newcommand{{\\Roll{prefix}{vtag}TunedValRawSMAPE}}{{{float(sel_row['val_mean_smape_raw']):.1f}}}",
-                    f"\\newcommand{{\\Roll{prefix}{vtag}TunedValSmSMAPE}}{{{float(sel_row['val_mean_smape_smooth']):.1f}}}",
-                    f"\\newcommand{{\\Roll{prefix}{vtag}DefValRawSMAPE}}{{{float(def_row['val_mean_smape_raw']):.1f}}}",
-                    f"\\newcommand{{\\Roll{prefix}{vtag}DefValSmSMAPE}}{{{float(def_row['val_mean_smape_smooth']):.1f}}}",
-                ]
-            )
+            vv = v_sub[v_sub["variant"] == variant]
+            sel_row = vv[vv["is_selected"].astype(bool)].iloc[0]
+            def_row = vv[vv["is_default"].astype(bool)].iloc[0]
+            macro(f"Roll{prefix}{vtag}TunedW", str(int(sel_row["window"])))
+            macro(f"Roll{prefix}{vtag}TunedLag", str(int(sel_row["max_lag"])))
+            macro(f"Roll{prefix}{vtag}TunedValRawSMAPE", f"{float(sel_row['val_mean_smape_raw']):.1f}")
+            macro(f"Roll{prefix}{vtag}TunedValSmSMAPE", f"{float(sel_row['val_mean_smape_smooth']):.1f}")
+            macro(f"Roll{prefix}{vtag}DefValRawSMAPE", f"{float(def_row['val_mean_smape_raw']):.1f}")
+            macro(f"Roll{prefix}{vtag}DefValSmSMAPE", f"{float(def_row['val_mean_smape_smooth']):.1f}")
+            macro(f"Roll{prefix}{vtag}GridValRawSMAPEMin", f"{float(vv['val_mean_smape_raw'].min()):.1f}")
+            macro(f"Roll{prefix}{vtag}GridValRawSMAPEMax", f"{float(vv['val_mean_smape_raw'].max()):.1f}")
 
     # Summary macros for prose across cadences & targets
     model_short_tags = {
@@ -1430,11 +1870,12 @@ def render_rolling_origin_latex(
         "dynasir_stock_default": "StockDef",
         "dynasir_stock_tuned": "StockTuned",
         "arima": "Arima",
+        "arma_levels": "ArmaLevels",
         "static_sird": "Static",
         "naive": "Naive",
         "linear_trend": "Trend",
     }
-    for cad_id, ctag in (("daily_verified", "Daily"), ("weekly_2020_2026", "Weekly")):
+    for cad_id, ctag in cad_tags:
         for ttype, ttag in (("smooth", "Smooth"), ("raw", "Raw")):
             for mkey, mtag in model_short_tags.items():
                 r = sum_idx.loc[(cad_id, ttype, mkey)]
@@ -1447,13 +1888,14 @@ def render_rolling_origin_latex(
                     ("mape_deaths", "DeathMAPE"),
                     ("smape_deaths", "DeathSMAPE"),
                 ):
-                    lines.append(f"\\newcommand{{\\{base}{mname}Mean}}{{{_fmt_num(r[f'{metric}_mean'], 1)}}}")
-                    lines.append(f"\\newcommand{{\\{base}{mname}Med}}{{{_fmt_num(r[f'{metric}_median'], 1)}}}")
-                    lines.append(f"\\newcommand{{\\{base}{mname}IQR}}{{{_fmt_num(r[f'{metric}_iqr'], 1)}}}")
-                    lines.append(f"\\newcommand{{\\{base}{mname}SD}}{{{_fmt_num(r[f'{metric}_std'], 1)}}}")
+                    macro(f"{base}{mname}Mean", _fmt_num(r[f"{metric}_mean"], 1))
+                    macro(f"{base}{mname}Med", _fmt_num(r[f"{metric}_median"], 1))
+                    macro(f"{base}{mname}IQR", _fmt_num(r[f"{metric}_iqr"], 1))
+                    macro(f"{base}{mname}SD", _fmt_num(r[f"{metric}_std"], 1))
 
     # Horizon step headline macros (h=1 and h=H)
-    for cad_id, ctag, h_last in (("daily_verified", "Daily", 14), ("weekly_2020_2026", "Weekly", 4)):
+    for cad_id, ctag in cad_tags:
+        h_last = CADENCE_CONFIGS[cad_id].horizon
         for ttype, ttag in (("smooth", "Smooth"), ("raw", "Raw")):
             for mkey, mtag in (
                 ("dynasir_stick_default", "StickDef"),
@@ -1463,112 +1905,162 @@ def render_rolling_origin_latex(
             ):
                 r1 = hz_idx.loc[(cad_id, ttype, mkey, 1)]
                 rl = hz_idx.loc[(cad_id, ttype, mkey, h_last)]
-                lines.append(f"\\newcommand{{\\Roll{ctag}{ttag}{mtag}HzOneCaseSMAPE}}{{{float(r1['mean_smape_cases']):.1f}}}")
-                lines.append(f"\\newcommand{{\\Roll{ctag}{ttag}{mtag}HzOneDeathSMAPE}}{{{float(r1['mean_smape_deaths']):.1f}}}")
-                lines.append(f"\\newcommand{{\\Roll{ctag}{ttag}{mtag}HzLastCaseSMAPE}}{{{float(rl['mean_smape_cases']):.1f}}}")
-                lines.append(f"\\newcommand{{\\Roll{ctag}{ttag}{mtag}HzLastDeathSMAPE}}{{{float(rl['mean_smape_deaths']):.1f}}}")
+                macro(f"Roll{ctag}{ttag}{mtag}HzOneCaseSMAPE", f"{float(r1['mean_smape_cases']):.1f}")
+                macro(f"Roll{ctag}{ttag}{mtag}HzOneDeathSMAPE", f"{float(r1['mean_smape_deaths']):.1f}")
+                macro(f"Roll{ctag}{ttag}{mtag}HzLastCaseSMAPE", f"{float(rl['mean_smape_cases']):.1f}")
+                macro(f"Roll{ctag}{ttag}{mtag}HzLastDeathSMAPE", f"{float(rl['mean_smape_deaths']):.1f}")
 
-    # Paired test prose macros
-    comp_tags = {
-        "arima": "Arima",
-        "static_sird": "Static",
-        "naive": "Naive",
-        "linear_trend": "Trend",
-        "dynasir_stock_default": "StockDef",
-        "dynasir_stick_default": "StickDef",
-    }
-    for cad_id, ctag in (("daily_verified", "Daily"), ("weekly_2020_2026", "Weekly")):
+    # Paired test prose macros (every comparison in the CSV, sMAPE outcomes)
+    for cad_id, ctag in cad_tags:
         for ttype, ttag in (("smooth", "Smooth"), ("raw", "Raw")):
-            for ref_key, rtag in (
-                ("dynasir_stick_default", "StickDef"),
-                ("dynasir_stick_tuned", "StickTuned"),
-                ("dynasir_stock_default", "StockDef"),
-            ):
-                for comp_key, cmtag in comp_tags.items():
-                    if (cad_id, ttype, ref_key, comp_key, "smape_cases") not in pair_idx.index:
-                        continue
-                    for metric, mname in (("smape_cases", "CaseSMAPE"), ("smape_deaths", "DeathSMAPE")):
-                        pr = pair_idx.loc[(cad_id, ttype, ref_key, comp_key, metric)]
-                        pbase = f"Roll{ctag}{ttag}{rtag}Vs{cmtag}{mname}"
-                        lines.append(f"\\newcommand{{\\{pbase}Win}}{{{float(pr['win_rate_pct']):.1f}}}")
-                        lines.append(f"\\newcommand{{\\{pbase}Diff}}{{{float(pr['mean_diff']):.1f}}}")
-                        lines.append(f"\\newcommand{{\\{pbase}WilcoxP}}{{{_fmt_p_prose(pr['wilcoxon_p'])}}}")
-                        lines.append(f"\\newcommand{{\\{pbase}DmP}}{{{_fmt_p_prose(pr['dm_p'])}}}")
+            for ref_key, comp_key in PAIRED_COMPARISONS:
+                rtag = model_short_tags[ref_key]
+                cmtag = model_short_tags[comp_key]
+                for metric, mname in (("smape_cases", "CaseSMAPE"), ("smape_deaths", "DeathSMAPE")):
+                    pr = pair_idx.loc[(cad_id, ttype, ref_key, comp_key, metric)]
+                    pbase = f"Roll{ctag}{ttag}{rtag}Vs{cmtag}{mname}"
+                    macro(f"{pbase}Win", f"{float(pr['win_rate_pct']):.1f}")
+                    macro(f"{pbase}Diff", f"{float(pr['mean_diff']):.1f}")
+                    macro(f"{pbase}CI", _fmt_ci(pr["ci95_lo"], pr["ci95_hi"]))
+                    macro(f"{pbase}WilcoxP", _fmt_p_prose(pr["wilcoxon_p"]))
+                    macro(f"{pbase}DmP", _fmt_p_prose(pr["dm_p"]))
+                    macro(f"{pbase}BartP", _fmt_p_prose(pr["dm_p_bartlett"]))
+                    if bool(pr["is_primary"]):
+                        macro(f"{pbase}HolmP", _fmt_p_prose(pr["dm_p_holm"], "Holm"))
+
+    # Inference-design and diagnostics macros
+    prim = paired_df[paired_df["is_primary"].astype(bool)]
+    macro("RollPrimaryFamilySize", str(int(len(prim))))
+    macro("RollPrimaryHolmSignificant", str(int((prim["dm_p_holm"] < 0.05).sum())))
+    macro("RollPrimaryUnadjustedSignificant", str(int((prim["dm_p"] < 0.05).sum())))
+    macro("RollPrimaryMaxLagOneAutocorr", f"{float(prim['lag1_autocorr'].max()):.2f}")
+    macro("RollPrimaryBartlettFallbacks", str(int((prim["dm_kernel"] != "rectangular").sum())))
+
+    def _p_bound(value: float, sub: str, relation: str) -> str:
+        sym = f"p_{{\\text{{{sub}}}}}" if sub else "p"
+        if float(value) < 0.001:
+            return f"${sym} < 0.001$"
+        return f"${sym} {relation} {float(value):.3f}$"
+
+    constant_comps = {"static_sird", "linear_trend"}
+    groups = {
+        "Const": prim[prim["comp_model"].isin(constant_comps)],
+        "Arima": prim[prim["comp_model"] == "arima"],
+        "Family": prim[~prim["comp_model"].isin(constant_comps | {"arima"})],
+    }
+    for gtag, grp in groups.items():
+        macro(f"RollPrimary{gtag}Tests", str(int(len(grp))))
+        macro(f"RollPrimary{gtag}HolmSignificant", str(int((grp["dm_p_holm"] < 0.05).sum())))
+        macro(f"RollPrimary{gtag}MaxHolmP", _p_bound(grp["dm_p_holm"].max(), "Holm", r"\le"))
+        macro(f"RollPrimary{gtag}MinHolmP", _p_bound(grp["dm_p_holm"].min(), "Holm", r"\ge"))
+        macro(f"RollPrimary{gtag}MinP", _p_bound(grp["dm_p"].min(), "", r"\ge"))
+    macro("RollPlatform", _tex_escape(dtext("all", "platform")))
+    macro("RollStatsmodelsVersion", _tex_escape(dtext("all", "statsmodels_version")))
+    for cad_id, ctag in cad_tags:
+        macro(f"Roll{ctag}BlockLen", str(int(dval(cad_id, "bootstrap_block_len"))))
+        macro(f"Roll{ctag}DmLag", str(int(dval(cad_id, "dm_lag_q"))))
+        macro(f"Roll{ctag}BartlettBw", str(int(dval(cad_id, "bartlett_bandwidth"))))
+        macro(f"Roll{ctag}AicLagAtBoundPct", f"{dval(cad_id, 'aic_lag_at_bound_share_pct'):.0f}")
+        macro(f"Roll{ctag}AicLagFits", str(int(dval(cad_id, "aic_lag_fits"))))
+        macro(f"Roll{ctag}VarFallbackFits", str(int(dval(cad_id, "var_fallback_fits"))))
+        n_bad = dval(cad_id, "arima_nonconverged_candidates")
+        n_all = dval(cad_id, "arima_candidates")
+        macro(f"Roll{ctag}ArimaNonconverged", f"{int(n_bad):,}")
+        macro(f"Roll{ctag}ArimaCandidates", f"{int(n_all):,}")
+        macro(f"Roll{ctag}ArimaNonconvergedPct", f"{100.0 * n_bad / n_all:.1f}")
+        for mtag_l, mtag in (("case", "Case"), ("death", "Death")):
+            macro(f"Roll{ctag}{mtag}TopShareMin", f"{dval(cad_id, f'{mtag_l}_mae_top_origin_share_min_pct'):.0f}")
+            macro(f"Roll{ctag}{mtag}TopShareMax", f"{dval(cad_id, f'{mtag_l}_mae_top_origin_share_max_pct'):.0f}")
+            macro(f"Roll{ctag}{mtag}TopOriginModal", dtext(cad_id, f"{mtag_l}_mae_top_origin_modal"))
+            macro(f"Roll{ctag}{mtag}TopOriginModalCount", str(int(dval(cad_id, f"{mtag_l}_mae_top_origin_modal"))))
+        macro(f"Roll{ctag}StockTopDeathOrigin", dtext(cad_id, "stock_tuned_top_death_origin_mae"))
+        macro(f"Roll{ctag}StockTopDeathOriginMAE", _fmt_num(dval(cad_id, "stock_tuned_top_death_origin_mae"), 1))
+        macro(f"Roll{ctag}StockTopDeathSharePct", f"{dval(cad_id, 'stock_tuned_top_death_origin_share_pct'):.0f}")
+        macro(f"Roll{ctag}StockTopRawDeathInc", f"{int(round(dval(cad_id, 'stock_top_origin_raw_death_increment'))):,}")
+        macro(
+            f"Roll{ctag}StockTopPrevRawDeathIncMed",
+            f"{int(round(dval(cad_id, 'stock_top_origin_prev28_raw_death_increment_median'))):,}",
+        )
+        macro(
+            f"Roll{ctag}StickAtStockParamsDeathMAEAtTop",
+            _fmt_num(dval(cad_id, "stick_at_stock_tuned_params_death_mae_at_stock_top"), 1),
+        )
+        macro(f"Roll{ctag}StaticDeNotConverged", str(int(dval(cad_id, "static_sird_de_not_converged"))))
+        for mkey in DIAG_MODELS:
+            mtag = model_short_tags[mkey]
+            macro(f"Roll{ctag}{mtag}CaseTopSharePct", f"{dval(cad_id, f'case_mae_top_origin_share_pct__{mkey}'):.0f}")
+            macro(f"Roll{ctag}{mtag}DeathTopSharePct", f"{dval(cad_id, f'death_mae_top_origin_share_pct__{mkey}'):.0f}")
+            macro(f"Roll{ctag}{mtag}DeathMAEExclTop", _fmt_num(dval(cad_id, f"death_mae_mean_excl_stock_top__{mkey}"), 1))
+            macro(f"Roll{ctag}{mtag}DeathMAEAtTop", _fmt_num(dval(cad_id, f"death_mae_at_stock_top__{mkey}"), 1))
 
     # ------------------------------------------------------------------
-    # Table 2 (main manuscript): Verified Daily (Smoothed) + Native Weekly (Smoothed) + Native Weekly (Raw)
+    # Table 2 (main manuscript): daily smoothed + weekly smoothed + weekly raw
     # ------------------------------------------------------------------
-    main_panels = [
-        (
-            "daily_verified",
-            "smooth",
-            r"Verified Pre-PHEIC Daily (33 origins, 2022-08-31 to 2023-04-12; $h = 1\text{--}14$\,d; causal $w=7$ target)",
-        ),
-        (
-            "weekly_2020_2026",
-            "smooth",
-            r"Native \texttt{W-SUN} Weekly (63 origins, 2025-02-09 to 2026-04-19; $h = 1\text{--}4$\,w; causal $w=3$ target)",
-        ),
-        (
-            "weekly_2020_2026",
-            "raw",
-            r"Native \texttt{W-SUN} Weekly (63 origins, 2025-02-09 to 2026-04-19; $h = 1\text{--}4$\,w; raw OWID target)",
-        ),
-    ]
+    def _panel_title(cad_id: str, ttype: str) -> str:
+        spec = CADENCE_CONFIGS[cad_id]
+        t_sub = summary_df[(summary_df["cadence"] == cad_id) & (summary_df["target_type"] == ttype)]
+        n_test = int(t_sub["n_origins"].iloc[0])
+        unit = "days" if spec.horizon_unit == "d" else "weeks"
+        name = (
+            "Verified Pre-PHEIC Daily"
+            if cad_id == "daily_verified"
+            else r"Native \texttt{W-SUN} Weekly"
+        )
+        target = (
+            f"causal $w_{{\\text{{ref}}}}={spec.w_ref}$ smoothed target"
+            if ttype == "smooth"
+            else "raw OWID target"
+        )
+        return (
+            f"{name} ($K={n_test}$ origins, {t_sub['first_origin'].iloc[0]} to "
+            f"{t_sub['last_origin'].iloc[0]}; $h = 1\\text{{--}}{spec.horizon}$ {unit}; {target})"
+        )
+
     main_models = [
         "dynasir_stick_tuned",
         "dynasir_stick_default",
+        "dynasir_stock_tuned",
         "dynasir_stock_default",
         "arima",
         "static_sird",
-        "naive",
         "linear_trend",
+        "naive",
     ]
     main_rows: list[str] = []
-    for p_idx, (cad_id, ttype, p_title) in enumerate(main_panels):
+    for p_idx, (cad_id, ttype) in enumerate(PRIMARY_PANELS):
         if p_idx > 0:
             main_rows.append(r"\midrule")
-        main_rows.append(f"\\multicolumn{{5}}{{l}}{{\\textbf{{{p_title}}}}} \\\\")
+        main_rows.append(f"\\multicolumn{{5}}{{l}}{{\\textbf{{{_panel_title(cad_id, ttype)}}}}} \\\\")
         panel_rows = [sum_idx.loc[(cad_id, ttype, mk)] for mk in main_models]
-        best_c_mae = min(float(r["mae_cases_mean"]) for r in panel_rows)
-        best_c_sm = min(float(r["smape_cases_mean"]) for r in panel_rows)
-        best_d_mae = min(float(r["mae_deaths_mean"]) for r in panel_rows)
-        best_d_sm = min(float(r["smape_deaths_mean"]) for r in panel_rows)
+        best = {
+            col: min(float(r[col]) for r in panel_rows)
+            for col in ("mae_cases_mean", "smape_cases_mean", "mae_deaths_mean", "smape_deaths_mean")
+        }
+
+        def _cell(r: pd.Series, metric: str, as_num: bool) -> str:
+            mean_v = float(r[f"{metric}_mean"])
+            mean_s = _fmt_num(mean_v, 1) if as_num else f"{mean_v:.1f}"
+            med_s = _fmt_num(r[f"{metric}_median"], 1) if as_num else f"{float(r[f'{metric}_median']):.1f}"
+            if mean_v <= best[f"{metric}_mean"] + 1e-12:
+                mean_s = f"\\textbf{{{mean_s}}}"
+            return f"{mean_s} ({med_s})"
 
         for mk in main_models:
             r = sum_idx.loc[(cad_id, ttype, mk)]
-            c_mae_m = _fmt_num(r["mae_cases_mean"], 1)
-            c_mae_med = _fmt_num(r["mae_cases_median"], 1)
-            c_sm_m = f"{float(r['smape_cases_mean']):.1f}"
-            c_sm_med = f"{float(r['smape_cases_median']):.1f}"
-            d_mae_m = _fmt_num(r["mae_deaths_mean"], 1)
-            d_mae_med = _fmt_num(r["mae_deaths_median"], 1)
-            d_sm_m = f"{float(r['smape_deaths_mean']):.1f}"
-            d_sm_med = f"{float(r['smape_deaths_median']):.1f}"
-
-            if float(r["mae_cases_mean"]) <= best_c_mae + 1e-12:
-                c_mae_m = f"\\textbf{{{c_mae_m}}}"
-            if float(r["smape_cases_mean"]) <= best_c_sm + 1e-12:
-                c_sm_m = f"\\textbf{{{c_sm_m}}}"
-            if float(r["mae_deaths_mean"]) <= best_d_mae + 1e-12:
-                d_mae_m = f"\\textbf{{{d_mae_m}}}"
-            if float(r["smape_deaths_mean"]) <= best_d_sm + 1e-12:
-                d_sm_m = f"\\textbf{{{d_sm_m}}}"
-
             main_rows.append(
                 f"{MODEL_TEX_LABELS[mk]} & "
-                f"{c_mae_m} ({c_mae_med}) & "
-                f"{c_sm_m} ({c_sm_med}) & "
-                f"{d_mae_m} ({d_mae_med}) & "
-                f"{d_sm_m} ({d_sm_med}) \\\\"
+                f"{_cell(r, 'mae_cases', True)} & "
+                f"{_cell(r, 'smape_cases', False)} & "
+                f"{_cell(r, 'mae_deaths', True)} & "
+                f"{_cell(r, 'smape_deaths', False)} \\\\"
             )
-    lines.append(f"\\newcommand{{\\RollingOriginMainTableRows}}{{{chr(10).join(main_rows)}}}")
+    macro("RollingOriginMainTableRows", "\n".join(main_rows))
 
     # ------------------------------------------------------------------
     # Supplementary Table S10(a): Pre-test validation hyperparameter summary
     # ------------------------------------------------------------------
     val_rows_tex: list[str] = []
-    for cad_id in ("daily_verified", "weekly_2020_2026"):
+    for cad_id, _ in cad_tags:
         spec = CADENCE_CONFIGS[cad_id]
         v_sub = val_grid_df[val_grid_df["cadence"] == cad_id]
         for variant, vlabel in (
@@ -1584,10 +2076,11 @@ def render_rolling_origin_latex(
                 f"$(w^*={int(sel_r['window'])},\\;\\ell^*={int(sel_r['max_lag'])})$ & "
                 f"{float(sel_r['val_mean_smape_raw']):.1f} & {float(sel_r['val_mean_smape_smooth']):.1f} \\\\"
             )
-    lines.append(f"\\newcommand{{\\RollingOriginValSummaryRows}}{{{chr(10).join(val_rows_tex)}}}")
+    macro("RollingOriginValSummaryRows", "\n".join(val_rows_tex))
 
     # ------------------------------------------------------------------
     # Supplementary Table S10(b)-(c): Complete across-origin summary
+    # (MAPE stays in the CSV; the table keeps MAE and sMAPE to remain legible)
     # ------------------------------------------------------------------
     def _full_summary_rows(cad_id: str) -> str:
         out_r: list[str] = []
@@ -1597,104 +2090,93 @@ def render_rolling_origin_latex(
             for mkey, _ in MODEL_SPECS:
                 r = sum_idx.loc[(cad_id, ttype, mkey)]
                 out_r.append(
-                    f"{TARGET_TEX_LABELS[ttype]} & {MODEL_TEX_LABELS[mkey]} & "
+                    f"{TARGET_TEX_LABELS[ttype]} & {SHORT_MODEL_LABELS[mkey]} & "
                     f"{_fmt_num(r['mae_cases_mean'], 1)} ({_fmt_num(r['mae_cases_median'], 1)}) & "
-                    f"{_fmt_num(r['mape_cases_mean'], 1)} & "
                     f"{float(r['smape_cases_mean']):.1f} $\\pm$ {float(r['smape_cases_std']):.1f} & "
                     f"{float(r['smape_cases_median']):.1f} [{float(r['smape_cases_iqr']):.1f}] & "
                     f"{_fmt_num(r['mae_deaths_mean'], 1)} ({_fmt_num(r['mae_deaths_median'], 1)}) & "
-                    f"{_fmt_num(r['mape_deaths_mean'], 1)} & "
                     f"{float(r['smape_deaths_mean']):.1f} $\\pm$ {float(r['smape_deaths_std']):.1f} & "
                     f"{float(r['smape_deaths_median']):.1f} [{float(r['smape_deaths_iqr']):.1f}] \\\\"
                 )
         return "\n".join(out_r)
 
-    lines.append(f"\\newcommand{{\\RollingOriginDailyFullRows}}{{{_full_summary_rows('daily_verified')}}}")
-    lines.append(f"\\newcommand{{\\RollingOriginWeeklyFullRows}}{{{_full_summary_rows('weekly_2020_2026')}}}")
+    macro("RollingOriginDailyFullRows", _full_summary_rows("daily_verified"))
+    macro("RollingOriginWeeklyFullRows", _full_summary_rows("weekly_2020_2026"))
 
     # ------------------------------------------------------------------
-    # Supplementary Table S11(a): Horizon-by-horizon summary
+    # Supplementary Table S11: Horizon-by-horizon summary
     # ------------------------------------------------------------------
     hz_models = [
-        ("dynasir_stick_tuned", "Stick-break (tuned)"),
-        ("dynasir_stick_default", "Stick-break (default)"),
-        ("dynasir_stock_default", r"Stock \texttt{v1.0.0} (default)"),
-        ("arima", "ARIMA Incidence"),
-        ("static_sird", "Static SIRD"),
+        "dynasir_stick_tuned",
+        "dynasir_stick_default",
+        "dynasir_stock_default",
+        "arima",
+        "static_sird",
     ]
     hz_rows_tex: list[str] = []
     for c_idx, (cad_id, ttype, h_list, c_lbl) in enumerate(
         [
-            ("daily_verified", "smooth", [1, 3, 7, 10, 14], "Verified Daily (smoothed)"),
-            ("weekly_2020_2026", "smooth", [1, 2, 3, 4], "Native Weekly (smoothed)"),
-            ("weekly_2020_2026", "raw", [1, 2, 3, 4], "Native Weekly (raw OWID)"),
+            ("daily_verified", "smooth", [1, 3, 7, 10, 14], "Verified daily (smoothed)"),
+            ("weekly_2020_2026", "smooth", [1, 2, 3, 4], "Native weekly (smoothed)"),
+            ("weekly_2020_2026", "raw", [1, 2, 3, 4], "Native weekly (raw OWID)"),
         ]
     ):
         if c_idx > 0:
             hz_rows_tex.append(r"\midrule")
-        for mkey, mlbl in hz_models:
-            cells = [c_lbl, mlbl]
+        for mkey in hz_models:
+            cells = [c_lbl, SHORT_MODEL_LABELS[mkey]]
             for h_step in h_list:
                 hr = hz_idx.loc[(cad_id, ttype, mkey, h_step)]
                 cells.append(f"{float(hr['mean_smape_cases']):.1f} / {float(hr['mean_smape_deaths']):.1f}")
             if len(h_list) < 5:
                 cells.append("--")
             hz_rows_tex.append(" & ".join(cells) + r" \\")
-    lines.append(f"\\newcommand{{\\RollingOriginHorizonSummaryRows}}{{{chr(10).join(hz_rows_tex)}}}")
+    macro("RollingOriginHorizonSummaryRows", "\n".join(hz_rows_tex))
 
     # ------------------------------------------------------------------
-    # Supplementary Table S11(b): Paired across-origin comparisons
+    # Supplementary Table S12: Primary-family paired across-origin comparisons
     # ------------------------------------------------------------------
-    pair_specs = [
-        ("daily_verified", "smooth", "dynasir_stick_default", "arima"),
-        ("daily_verified", "smooth", "dynasir_stick_default", "static_sird"),
-        ("daily_verified", "smooth", "dynasir_stick_default", "naive"),
-        ("daily_verified", "smooth", "dynasir_stick_default", "linear_trend"),
-        ("daily_verified", "smooth", "dynasir_stick_default", "dynasir_stock_default"),
-        ("daily_verified", "smooth", "dynasir_stick_tuned", "dynasir_stick_default"),
-        ("weekly_2020_2026", "smooth", "dynasir_stick_default", "arima"),
-        ("weekly_2020_2026", "smooth", "dynasir_stick_default", "static_sird"),
-        ("weekly_2020_2026", "smooth", "dynasir_stick_default", "naive"),
-        ("weekly_2020_2026", "smooth", "dynasir_stick_default", "dynasir_stock_default"),
-        ("weekly_2020_2026", "smooth", "dynasir_stick_tuned", "dynasir_stick_default"),
-        ("weekly_2020_2026", "raw", "dynasir_stick_default", "arima"),
-        ("weekly_2020_2026", "raw", "dynasir_stick_default", "static_sird"),
-        ("weekly_2020_2026", "raw", "dynasir_stick_default", "naive"),
-        ("weekly_2020_2026", "raw", "dynasir_stick_default", "dynasir_stock_default"),
-        ("weekly_2020_2026", "raw", "dynasir_stick_tuned", "dynasir_stick_default"),
-    ]
-    short_m = {
+    pair_short = {
         "dynasir_stick_default": "Stick (def.)",
         "dynasir_stick_tuned": "Stick (tuned)",
         "dynasir_stock_default": "Stock (def.)",
+        "dynasir_stock_tuned": "Stock (tuned)",
         "arima": "ARIMA",
         "static_sird": "Static SIRD",
-        "naive": "Naive",
-        "linear_trend": "Linear Trend",
+        "linear_trend": "Linear trend",
     }
-    short_cad = {"daily_verified": "Daily (sm.)", "weekly_2020_2026": "Weekly"}
     pair_rows_tex: list[str] = []
-    prev_grp = None
-    for cad_id, ttype, ref_k, comp_k in pair_specs:
-        grp_id = (cad_id, ttype)
-        if prev_grp is not None and grp_id != prev_grp:
+    for p_idx, (cad_id, ttype) in enumerate(PRIMARY_PANELS):
+        if p_idx > 0:
             pair_rows_tex.append(r"\midrule")
-        prev_grp = grp_id
-        cad_lbl = "Daily (sm.)" if cad_id == "daily_verified" else f"Weekly ({'sm.' if ttype == 'smooth' else 'raw'})"
-        for metric, out_lbl in (("smape_cases", "Cases sMAPE"), ("smape_deaths", "Deaths sMAPE")):
-            pr = pair_idx.loc[(cad_id, ttype, ref_k, comp_k, metric)]
-            pair_rows_tex.append(
-                f"{cad_lbl} & {short_m[comp_k]} vs.\\ {short_m[ref_k]} & {out_lbl} & "
-                f"{float(pr['mean_diff']):.1f} & "
-                f"[{float(pr['ci95_lo']):.1f}, {float(pr['ci95_hi']):.1f}] & "
-                f"{float(pr['win_rate_pct']):.1f} & "
-                f"{_fmt_p(pr['wilcoxon_p'])} & "
-                f"{float(pr['dm_stat']):.2f} & "
-                f"{_fmt_p(pr['dm_p'])} \\\\"
-            )
-    lines.append(f"\\newcommand{{\\RollingOriginPairedTestsRows}}{{{chr(10).join(pair_rows_tex)}}}")
+        cad_lbl = ("Daily" if cad_id == "daily_verified" else "Weekly") + (
+            " (sm.)" if ttype == "smooth" else " (raw)"
+        )
+        for ref_k, comp_k in PRIMARY_COMPARISONS:
+            for metric, out_lbl in (("smape_cases", "Cases"), ("smape_deaths", "Deaths")):
+                pr = pair_idx.loc[(cad_id, ttype, ref_k, comp_k, metric)]
+                kern = "" if pr["dm_kernel"] == "rectangular" else r"$^{\dagger}$"
+                pair_rows_tex.append(
+                    f"{cad_lbl} & {pair_short[comp_k]} vs.\\ {pair_short[ref_k]} & {out_lbl} & "
+                    f"{float(pr['mean_diff']):.1f} & "
+                    f"{_fmt_ci(pr['ci95_lo'], pr['ci95_hi'])} & "
+                    f"{float(pr['win_rate_pct']):.1f} & "
+                    f"{float(pr['dm_stat']):.2f}{kern} & "
+                    f"{_fmt_p(pr['dm_p'])} & "
+                    f"{_fmt_p(pr['dm_p_holm'])} & "
+                    f"{_fmt_p(pr['dm_p_bartlett'])} & "
+                    f"{_fmt_p(pr['wilcoxon_p'])} \\\\"
+                )
+    macro("RollingOriginPairedTestsRows", "\n".join(pair_rows_tex))
 
     return "\n".join(lines) + "\n"
+
+
+def _atomic_write(path: Path, writer) -> None:
+    """Write through a sibling temporary file and rename it into place."""
+    tmp = path.with_name(path.name + ".tmp")
+    writer(tmp)
+    os.replace(tmp, path)
 
 
 def _write_all_outputs(
@@ -1702,34 +2184,121 @@ def _write_all_outputs(
     per_origin_df: pd.DataFrame,
     horizon_df: pd.DataFrame,
 ) -> None:
-    """Compute summaries, paired tests, LaTeX macros, and figure, then write all outputs."""
+    """Compute summaries, paired tests, diagnostics, macros, and figure; write all.
+
+    Every artifact is first rendered to a temporary sibling file; the renames
+    happen only after all of them were produced, so an interrupted run never
+    leaves a mixture of old and new outputs.
+    """
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     LATEX_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     summary_df = summarize_per_origin(per_origin_df)
     paired_df = compute_paired_tests(per_origin_df)
+    diag_df = compute_diagnostics(val_grid_df, per_origin_df)
     latex_tex = render_rolling_origin_latex(
-        val_grid_df, per_origin_df, summary_df, horizon_df, paired_df
+        val_grid_df, per_origin_df, summary_df, horizon_df, paired_df, diag_df
     )
 
-    tmp_fig = FIG_PATH.with_name(FIG_PATH.stem + ".tmp" + FIG_PATH.suffix)
-    plot_rolling_origin_evaluation(per_origin_df, horizon_df, tmp_fig)
+    staged: list[tuple[Path, Path]] = []
 
-    val_grid_df.to_csv(VAL_CSV_PATH, index=False)
-    per_origin_df.to_csv(ORIGIN_CSV_PATH, index=False)
-    summary_df.to_csv(SUMMARY_CSV_PATH, index=False)
-    horizon_df.to_csv(HORIZON_CSV_PATH, index=False)
-    paired_df.to_csv(PAIRED_CSV_PATH, index=False)
-    LATEX_PATH.write_text(latex_tex, encoding="utf-8")
-    tmp_fig.replace(FIG_PATH)
+    def stage(path: Path, writer) -> None:
+        tmp = path.with_name(path.stem + ".tmp" + path.suffix)
+        writer(tmp)
+        staged.append((tmp, path))
 
-    print(f"[OK] Saved {VAL_CSV_PATH} ({len(val_grid_df)} rows)", flush=True)
-    print(f"[OK] Saved {ORIGIN_CSV_PATH} ({len(per_origin_df)} rows)", flush=True)
-    print(f"[OK] Saved {SUMMARY_CSV_PATH} ({len(summary_df)} rows)", flush=True)
-    print(f"[OK] Saved {HORIZON_CSV_PATH} ({len(horizon_df)} rows)", flush=True)
-    print(f"[OK] Saved {PAIRED_CSV_PATH} ({len(paired_df)} rows)", flush=True)
+    stage(FIG_PATH, lambda t: plot_rolling_origin_evaluation(per_origin_df, horizon_df, t))
+    stage(VAL_CSV_PATH, lambda t: val_grid_df.to_csv(t, index=False))
+    stage(ORIGIN_CSV_PATH, lambda t: per_origin_df.to_csv(t, index=False))
+    stage(SUMMARY_CSV_PATH, lambda t: summary_df.to_csv(t, index=False))
+    stage(HORIZON_CSV_PATH, lambda t: horizon_df.to_csv(t, index=False))
+    stage(PAIRED_CSV_PATH, lambda t: paired_df.to_csv(t, index=False))
+    stage(DIAG_CSV_PATH, lambda t: diag_df.to_csv(t, index=False))
+    stage(LATEX_PATH, lambda t: t.write_text(latex_tex, encoding="utf-8"))
+    for tmp, path in staged:
+        os.replace(tmp, path)
+
+    for path, n_rows in (
+        (VAL_CSV_PATH, len(val_grid_df)),
+        (ORIGIN_CSV_PATH, len(per_origin_df)),
+        (SUMMARY_CSV_PATH, len(summary_df)),
+        (HORIZON_CSV_PATH, len(horizon_df)),
+        (PAIRED_CSV_PATH, len(paired_df)),
+        (DIAG_CSV_PATH, len(diag_df)),
+    ):
+        print(f"[OK] Saved {path} ({n_rows} rows)", flush=True)
     print(f"[OK] Saved {LATEX_PATH}", flush=True)
     print(f"[OK] Saved {FIG_PATH}", flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Checkpointed execution (one code path for single-shot and staged runs)
+# ---------------------------------------------------------------------------
+
+DEFAULT_CACHE_DIR = SCRIPT_DIR.parent / ".rolling_origin_cache"
+
+_FINGERPRINT_CODE_FILES: tuple[str, ...] = (
+    "rolling_origin_benchmark.py",
+    "benchmark_static_vs_dynamic.py",
+    "rate_constraints_ablation.py",
+    "frozen_owid_loader.py",
+)
+
+
+def run_fingerprint() -> str:
+    """SHA-256 over everything a cached result depends on.
+
+    Covers the harness and the modules it imports from this directory, the
+    installed ``dynasir`` sources, the numerical library versions, and the
+    frozen input frames of every cadence. Checkpoints are keyed on this digest
+    (and on the tuned hyperparameters), so a change to code, data, or
+    environment can never silently reuse a stale result.
+    """
+    import dynasir as _dynasir
+    import scipy as _scipy
+    import statsmodels as _statsmodels
+
+    h = hashlib.sha256()
+    for name in _FINGERPRINT_CODE_FILES:
+        h.update(name.encode())
+        h.update((SCRIPT_DIR / name).read_bytes())
+    for src in sorted(Path(_dynasir.__file__).resolve().parent.rglob("*.py")):
+        h.update(src.name.encode())
+        h.update(src.read_bytes())
+    for mod in (np, pd, _scipy, _statsmodels):
+        h.update(f"{mod.__name__}={mod.__version__};".encode())
+    h.update(platform.python_version().encode())
+    for cad_id, spec in CADENCE_CONFIGS.items():
+        raw_df = load_frozen_owid(
+            iso_code=spec.iso_code,
+            cadence=spec.loader_cadence,
+            end_date=spec.end_date,
+            verify=True,
+        )
+        h.update(cad_id.encode())
+        h.update(pd.util.hash_pandas_object(raw_df, index=True).to_numpy().tobytes())
+    return h.hexdigest()
+
+
+def _params_key(fingerprint: str, best_params: dict[str, tuple[int, int]]) -> str:
+    payload = fingerprint + repr(sorted((k, tuple(int(v) for v in val)) for k, val in best_params.items()))
+    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def _validation_cache_path(cache_dir: Path, fingerprint: str) -> Path:
+    return cache_dir / f"validation_{fingerprint[:16]}.pkl"
+
+
+def _checkpoint_path(cache_dir: Path, cad_id: str, o_idx: int, key: str) -> Path:
+    return cache_dir / f"{cad_id}_{int(o_idx):03d}_{key}.pkl"
+
+
+def _pickle_atomic(path: Path, obj: object) -> None:
+    def _dump(tmp: Path) -> None:
+        with tmp.open("wb") as fh:
+            pickle.dump(obj, fh)
+
+    _atomic_write(path, _dump)
 
 
 def _parse_origin_range(spec_str: str | None, total: int) -> tuple[int, int]:
@@ -1746,8 +2315,12 @@ def _parse_origin_range(spec_str: str | None, total: int) -> tuple[int, int]:
     return start, end
 
 
-def _run_validation_stage(cache_dir: Path) -> None:
+def _run_validation_stage(cache_dir: Path, fingerprint: str) -> None:
     cache_dir.mkdir(parents=True, exist_ok=True)
+    val_path = _validation_cache_path(cache_dir, fingerprint)
+    if val_path.is_file():
+        print(f"[skip] validation cached for fingerprint {fingerprint[:16]}", flush=True)
+        return
     val_frames: list[pd.DataFrame] = []
     best_params_by_cadence: dict[str, dict[str, tuple[int, int]]] = {}
 
@@ -1766,32 +2339,42 @@ def _run_validation_stage(cache_dir: Path) -> None:
         best_params_by_cadence[cad_id] = best_params
         print(f"[validation] {cad_id}: best_params={best_params}", flush=True)
 
-    val_grid_df = pd.concat(val_frames, ignore_index=True)
-    val_grid_df.to_csv(cache_dir / "validation_grid.csv", index=False)
-    tmp_bp = cache_dir / "best_params.tmp.pkl"
-    with tmp_bp.open("wb") as fh:
-        pickle.dump(best_params_by_cadence, fh)
-    tmp_bp.replace(cache_dir / "best_params.pkl")
-    print(f"[OK] Saved validation cache to {cache_dir}", flush=True)
+    # Pickled (not CSV) so that finalize reads back bit-identical floats.
+    _pickle_atomic(val_path, (pd.concat(val_frames, ignore_index=True), best_params_by_cadence))
+    print(f"[OK] Saved validation cache {val_path}", flush=True)
 
 
-def _run_cadence_stage(cad_id: str, cache_dir: Path, origin_range: str | None) -> None:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    bp_path = cache_dir / "best_params.pkl"
-    if not bp_path.is_file():
-        raise FileNotFoundError(f"Missing {bp_path}; run --stage validation first.")
-    with bp_path.open("rb") as fh:
-        best_params_by_cadence = pickle.load(fh)
+def _load_validation_cache(
+    cache_dir: Path, fingerprint: str
+) -> tuple[pd.DataFrame, dict[str, dict[str, tuple[int, int]]]]:
+    val_path = _validation_cache_path(cache_dir, fingerprint)
+    if not val_path.is_file():
+        raise FileNotFoundError(
+            f"Missing {val_path}: no validation result for the current code, data, and "
+            "environment; run --stage validation first."
+        )
+    with val_path.open("rb") as fh:
+        return pickle.load(fh)
 
+
+def _run_cadence_stage(
+    cad_id: str,
+    cache_dir: Path,
+    fingerprint: str,
+    origin_range: str | None,
+    workers: int,
+) -> None:
+    _, best_params_by_cadence = _load_validation_cache(cache_dir, fingerprint)
     spec = CADENCE_CONFIGS[cad_id]
-    tasks = _build_cadence_test_tasks(cad_id, spec, best_params_by_cadence[cad_id])
+    best_params = best_params_by_cadence[cad_id]
+    key = _params_key(fingerprint, best_params)
+    tasks = _build_cadence_test_tasks(cad_id, spec, best_params)
     start_idx, end_idx = _parse_origin_range(origin_range, len(tasks))
     pending: list[tuple[int, str, tuple[object, ...]]] = []
     for task in tasks[start_idx:end_idx]:
         o_idx = int(task[1])
         t0_str = str(task[2])
-        ckpt = cache_dir / f"{cad_id}_{o_idx:03d}.pkl"
-        if ckpt.is_file():
+        if _checkpoint_path(cache_dir, cad_id, o_idx, key).is_file():
             print(f"[skip] {cad_id} origin {o_idx:03d} ({t0_str}) cached", flush=True)
             continue
         pending.append((o_idx, t0_str, task))
@@ -1800,31 +2383,33 @@ def _run_cadence_stage(cad_id: str, cache_dir: Path, origin_range: str | None) -
         print(f"[OK] All origins {start_idx}:{end_idx} for {cad_id} already cached", flush=True)
         return
 
-    with concurrent.futures.ProcessPoolExecutor(max_workers=2) as executor:
+    failures: list[str] = []
+    with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, int(workers))) as executor:
         fut_map = {
             executor.submit(_evaluate_single_test_origin, task): (o_idx, t0_str)
             for o_idx, t0_str, task in pending
         }
         for fut in concurrent.futures.as_completed(fut_map):
             o_idx, t0_str = fut_map[fut]
-            result = fut.result()
-            ckpt = cache_dir / f"{cad_id}_{o_idx:03d}.pkl"
-            tmp_ckpt = cache_dir / f"{cad_id}_{o_idx:03d}.tmp.pkl"
-            with tmp_ckpt.open("wb") as fh:
-                pickle.dump(result, fh)
-            tmp_ckpt.replace(ckpt)
+            try:
+                result = fut.result()
+            except Exception as exc:  # keep finished origins; report the failures together
+                failures.append(f"{cad_id} origin {o_idx:03d} ({t0_str}): {exc!r}")
+                continue
+            _pickle_atomic(_checkpoint_path(cache_dir, cad_id, o_idx, key), result)
             print(f"[progress] {cad_id} origin {o_idx:03d} ({t0_str}) done", flush=True)
+    if failures:
+        raise RuntimeError("Held-out origins failed:\n" + "\n".join(failures))
 
 
-def _run_finalize_stage(cache_dir: Path) -> None:
-    val_path = cache_dir / "validation_grid.csv"
-    if not val_path.is_file():
-        raise FileNotFoundError(f"Missing {val_path}; run --stage validation first.")
-    val_grid_df = pd.read_csv(val_path)
-
+def _collect_outputs(
+    cache_dir: Path, fingerprint: str
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    val_grid_df, best_params_by_cadence = _load_validation_cache(cache_dir, fingerprint)
     all_origin_rows: list[dict] = []
     all_horizon_steps: list[dict] = []
     for cad_id, spec in CADENCE_CONFIGS.items():
+        key = _params_key(fingerprint, best_params_by_cadence[cad_id])
         raw_df = load_frozen_owid(
             iso_code=spec.iso_code,
             cadence=spec.loader_cadence,
@@ -1834,7 +2419,7 @@ def _run_finalize_stage(cache_dir: Path) -> None:
         df_ref_full = preprocess_data(raw_df, window=spec.w_ref, frequency=spec.freq).copy()
         _, test_origins = build_origins(df_ref_full.index, spec)
         for o_idx in range(len(test_origins)):
-            ckpt = cache_dir / f"{cad_id}_{o_idx:03d}.pkl"
+            ckpt = _checkpoint_path(cache_dir, cad_id, o_idx, key)
             if not ckpt.is_file():
                 raise FileNotFoundError(f"Missing checkpoint {ckpt}")
             with ckpt.open("rb") as fh:
@@ -1845,24 +2430,58 @@ def _run_finalize_stage(cache_dir: Path) -> None:
     per_origin_df, horizon_df, _ = _aggregate_origin_horizon_outputs(
         all_origin_rows, all_horizon_steps
     )
+    return val_grid_df, per_origin_df, horizon_df
+
+
+def _run_finalize_stage(cache_dir: Path, fingerprint: str) -> None:
+    val_grid_df, per_origin_df, horizon_df = _collect_outputs(cache_dir, fingerprint)
     _write_all_outputs(val_grid_df, per_origin_df, horizon_df)
+
+
+def _read_committed_csv(path: Path) -> pd.DataFrame:
+    """Read a harness CSV with exact float round-tripping."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing {path}; run the benchmark first.")
+    df = pd.read_csv(path, float_precision="round_trip")
+    for col in ("var_path", "arima_order_cases", "arima_order_deaths"):
+        if col in df.columns:
+            df[col] = df[col].fillna("").astype(str)
+    return df
+
+
+def _run_render_stage() -> None:
+    """Rebuild summary, paired tests, diagnostics, macros, and figure from the
+    committed validation, per-origin, and by-horizon CSVs (no forecasting)."""
+    _write_all_outputs(
+        _read_committed_csv(VAL_CSV_PATH),
+        _read_committed_csv(ORIGIN_CSV_PATH),
+        _read_committed_csv(HORIZON_CSV_PATH),
+    )
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run leak-free dual-cadence rolling-origin evaluation (#10)."
+        description="Run the causal dual-cadence rolling-origin evaluation (#10)."
     )
     parser.add_argument(
         "--stage",
-        choices=("all", "validation", "daily", "weekly", "finalize"),
+        choices=("all", "validation", "daily", "weekly", "finalize", "render"),
         default="all",
-        help="Execution stage for single-shot or checkpointed sub-batch runs.",
+        help=(
+            "'all' runs validation, daily, weekly, and finalize in sequence through the "
+            "same checkpointed code path as the individual stages; 'render' only rebuilds "
+            "the derived tables, macros, and figure from the committed CSVs."
+        ),
     )
     parser.add_argument(
         "--cache-dir",
         type=Path,
-        default=Path("/tmp/dynasir_rolling_cache"),
-        help="Checkpoint directory for staged execution.",
+        default=DEFAULT_CACHE_DIR,
+        help=(
+            "Checkpoint directory (default: .rolling_origin_cache next to scripts/). "
+            "Checkpoints are keyed on a hash of code, data, environment, and tuned "
+            "hyperparameters, so stale entries are never reused."
+        ),
     )
     parser.add_argument(
         "--origin-range",
@@ -1870,19 +2489,30 @@ def main() -> None:
         default=None,
         help="Optional START:END origin slice for --stage daily or --stage weekly.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="Worker processes for held-out origins (results do not depend on it).",
+    )
     args = parser.parse_args()
+    if args.origin_range is not None and args.stage not in ("daily", "weekly"):
+        parser.error("--origin-range requires --stage daily or --stage weekly")
+    silence_third_party_noise()
+    if args.stage == "render":
+        _run_render_stage()
+        return
+    fingerprint = run_fingerprint()
+    print(f"[fingerprint] {fingerprint[:16]}", flush=True)
 
-    if args.stage == "all":
-        val_grid_df, per_origin_df, horizon_df, _ = run_heldout_rolling_benchmark()
-        _write_all_outputs(val_grid_df, per_origin_df, horizon_df)
-    elif args.stage == "validation":
-        _run_validation_stage(args.cache_dir)
-    elif args.stage == "daily":
-        _run_cadence_stage("daily_verified", args.cache_dir, args.origin_range)
-    elif args.stage == "weekly":
-        _run_cadence_stage("weekly_2020_2026", args.cache_dir, args.origin_range)
-    elif args.stage == "finalize":
-        _run_finalize_stage(args.cache_dir)
+    if args.stage in ("all", "validation"):
+        _run_validation_stage(args.cache_dir, fingerprint)
+    if args.stage in ("all", "daily"):
+        _run_cadence_stage("daily_verified", args.cache_dir, fingerprint, args.origin_range, args.workers)
+    if args.stage in ("all", "weekly"):
+        _run_cadence_stage("weekly_2020_2026", args.cache_dir, fingerprint, args.origin_range, args.workers)
+    if args.stage in ("all", "finalize"):
+        _run_finalize_stage(args.cache_dir, fingerprint)
 
 
 if __name__ == "__main__":

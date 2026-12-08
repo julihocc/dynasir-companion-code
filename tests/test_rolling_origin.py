@@ -1,82 +1,172 @@
-"""Offline regression, statistical consistency, and causality tests for Issue #10."""
+"""Offline regression, inference, and causality tests for the rolling-origin harness (#10).
+
+The causality tests pass *untruncated* frames to the production entry points
+(``forecast_all_models`` and ``run_validation_grid``), so they fail if any step
+reads beyond the forecast origin; ``test_leak_detector_negative_control``
+proves this by injecting a one-step leak and requiring the check to raise.
+"""
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import sys
-import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
+from scipy import stats
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_DIR = REPO_ROOT / "src" / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from benchmark_static_vs_dynamic import _backward_increments, _compute_metrics, _fit_best_arima_incidence  # noqa: E402
-from dynasir import DataContainer  # noqa: E402
-from frozen_owid_loader import SUBMITTED_END_DATE, load_frozen_owid  # noqa: E402
+import rolling_origin_benchmark as rob  # noqa: E402
+from benchmark_static_vs_dynamic import _compute_metrics  # noqa: E402
+from frozen_owid_loader import load_frozen_owid  # noqa: E402
 from rate_constraints_ablation import PARITY_REL_TOL  # noqa: E402
 from rolling_origin_benchmark import (  # noqa: E402
     CADENCE_CONFIGS,
-    DEFAULT_MAX_LAG,
+    DIAG_CSV_PATH,
     FIG_PATH,
     HORIZON_CSV_PATH,
     LATEX_PATH,
     MODEL_SPECS,
     ORIGIN_CSV_PATH,
     PAIRED_CSV_PATH,
+    PRIMARY_COMPARISONS,
+    PRIMARY_METRICS,
+    PRIMARY_PANELS,
     SUMMARY_CSV_PATH,
     VAL_CSV_PATH,
-    bartlett_hac_dm_test,
+    assert_post_origin_invariance,
+    bartlett_bandwidth,
+    bartlett_dm_sensitivity,
     build_origins,
+    compute_diagnostics,
+    compute_paired_tests,
+    default_block_length,
+    fit_best_arima_logdiff,
+    forecast_all_models,
     forecast_var_from_stage1,
+    hln_dm_test,
+    holm_adjust,
     moving_block_bootstrap_ci,
+    perturb_post_origin,
     reconstruct_stage1_custom,
     render_rolling_origin_latex,
-    safe_wilcoxon,
+    run_validation_grid,
     summarize_per_origin,
+    truncate_raw,
     verify_stock_parity_and_causality,
 )
 
+# Diagnostics rows that describe the machine that produced the artifacts.
+PROVENANCE_KEYS = {
+    "platform",
+    "python_version",
+    "numpy_version",
+    "pandas_version",
+    "scipy_version",
+    "statsmodels_version",
+}
+# Per-origin columns that are defined only for some model families.
+MODEL_SPECIFIC_COLS = {
+    "selected_var_lag",
+    "var_lag_bound",
+    "var_path",
+    "arima_nonconverged_candidates",
+    "arima_order_cases",
+    "arima_order_deaths",
+    "de_success",
+}
+
+
+def _read_csv(path: Path) -> pd.DataFrame:
+    """Read a committed artifact with exact float round-tripping."""
+    return pd.read_csv(path, float_precision="round_trip", keep_default_na=True)
+
+
+def _read_diag() -> pd.DataFrame:
+    diag = _read_csv(DIAG_CSV_PATH)
+    diag["text"] = diag["text"].fillna("").astype(str)
+    return diag
+
+
+def _load(cad_id: str) -> tuple[rob.CadenceSpec, pd.DataFrame, list[pd.Timestamp], list[pd.Timestamp]]:
+    spec = CADENCE_CONFIGS[cad_id]
+    raw_df = load_frozen_owid(spec.iso_code, spec.loader_cadence, end_date=spec.end_date, verify=True)
+    df_ref = rob.preprocess_data(raw_df, window=spec.w_ref, frequency=spec.freq)
+    val_origins, test_origins = build_origins(df_ref.index, spec)
+    return spec, raw_df, val_origins, test_origins
+
+
+def _committed_best_params(cad_id: str) -> dict[str, tuple[int, int]]:
+    val_df = _read_csv(VAL_CSV_PATH)
+    sel = val_df[(val_df["cadence"] == cad_id) & (val_df["is_selected"].astype(bool))]
+    return {str(r["variant"]): (int(r["window"]), int(r["max_lag"])) for _, r in sel.iterrows()}
+
+
+# ---------------------------------------------------------------------------
+# Artifacts and split boundaries
+# ---------------------------------------------------------------------------
+
 
 def test_rolling_origin_artifacts_exist_and_no_unexpected_nans() -> None:
-    """Confirm all rolling-origin CSVs, figure, and LaTeX macros exist cleanly."""
+    """All CSVs, the figure, and the macro file exist and are complete."""
     for path in (
         VAL_CSV_PATH,
         ORIGIN_CSV_PATH,
         SUMMARY_CSV_PATH,
         HORIZON_CSV_PATH,
         PAIRED_CSV_PATH,
+        DIAG_CSV_PATH,
         FIG_PATH,
         LATEX_PATH,
     ):
         assert path.is_file(), f"Missing artifact: {path}"
-
     assert FIG_PATH.stat().st_size > 10_000
 
-    val_df = pd.read_csv(VAL_CSV_PATH)
-    orig_df = pd.read_csv(ORIGIN_CSV_PATH)
-    sum_df = pd.read_csv(SUMMARY_CSV_PATH)
-    hz_df = pd.read_csv(HORIZON_CSV_PATH)
-    pair_df = pd.read_csv(PAIRED_CSV_PATH)
+    val_df = _read_csv(VAL_CSV_PATH)
+    orig_df = _read_csv(ORIGIN_CSV_PATH)
+    sum_df = _read_csv(SUMMARY_CSV_PATH)
+    hz_df = _read_csv(HORIZON_CSV_PATH)
+    pair_df = _read_csv(PAIRED_CSV_PATH)
 
     assert not val_df.isna().any().any()
     assert not sum_df.isna().any().any()
     assert not hz_df.isna().any().any()
-    assert not pair_df.isna().any().any()
+    assert not pair_df.drop(columns=["dm_p_holm"]).isna().any().any()
+    prim = pair_df["is_primary"].astype(bool)
+    assert not pair_df.loc[prim, "dm_p_holm"].isna().any()
+    assert pair_df.loc[~prim, "dm_p_holm"].isna().all()
 
-    non_lag_cols = [c for c in orig_df.columns if c != "selected_var_lag"]
-    assert not orig_df[non_lag_cols].isna().any().any()
-    var_mask = orig_df["model_key"].str.startswith("dynasir_")
-    assert not orig_df.loc[var_mask, "selected_var_lag"].isna().any()
+    common_cols = [c for c in orig_df.columns if c not in MODEL_SPECIFIC_COLS]
+    assert not orig_df[common_cols].isna().any().any()
+    dyn = orig_df["model_key"].isin(list(rob.DYNASIR_VARIANTS))
+    assert not orig_df.loc[dyn, ["selected_var_lag", "var_lag_bound", "var_path"]].isna().any().any()
+    assert not orig_df.loc[orig_df["model_key"] == "arima", "arima_nonconverged_candidates"].isna().any()
+    # No silent VAR fallback and no failed baseline optimisation in the committed run.
+    assert (orig_df.loc[dyn, "var_path"] == "full_var").all()
+    # Static SIRD optimiser status is recorded per origin and summarised in the diagnostics.
+    diag = _read_diag().set_index(["cadence", "key"])["value"]
+    for cad_id in CADENCE_CONFIGS:
+        st = orig_df[
+            (orig_df["cadence"] == cad_id)
+            & (orig_df["target_type"] == "smooth")
+            & (orig_df["model_key"] == "static_sird")
+        ]
+        n_bad = int((~st["de_success"].astype(bool)).sum())
+        assert n_bad == int(diag[(cad_id, "static_sird_de_not_converged")])
+        assert n_bad <= 0.05 * len(st)
 
 
 def test_split_boundaries_and_zero_val_test_overlap() -> None:
-    """Verify exact origin counts and strict disjointness of validation and test targets."""
-    val_df = pd.read_csv(VAL_CSV_PATH)
-    orig_df = pd.read_csv(ORIGIN_CSV_PATH)
+    """Exact origin counts and strict disjointness of validation and test targets."""
+    val_df = _read_csv(VAL_CSV_PATH)
+    orig_df = _read_csv(ORIGIN_CSV_PATH)
 
     expected = {
         "daily_verified": {
@@ -93,10 +183,9 @@ def test_split_boundaries_and_zero_val_test_overlap() -> None:
         },
     }
 
-    for cad_id, spec in CADENCE_CONFIGS.items():
-        raw_df = load_frozen_owid(spec.iso_code, spec.loader_cadence, end_date=spec.end_date, verify=True)
-        df_ref = reconstruct_stage1_custom(raw_df, spec, "stock_indep_logit", spec.w_ref)[0]
-        val_origins, test_origins = build_origins(df_ref.index, spec)
+    for cad_id in CADENCE_CONFIGS:
+        spec, raw_df, val_origins, test_origins = _load(cad_id)
+        df_ref = rob.preprocess_data(raw_df, window=spec.w_ref, frequency=spec.freq)
 
         exp = expected[cad_id]
         assert len(val_origins) == exp["n_val"]
@@ -107,12 +196,10 @@ def test_split_boundaries_and_zero_val_test_overlap() -> None:
         val_end_ts = pd.Timestamp(spec.val_end)
         for t0 in val_origins:
             loc0 = int(df_ref.index.get_loc(t0))
-            val_target_dates = df_ref.index[loc0 + 1 : loc0 + 1 + spec.horizon]
-            assert (val_target_dates <= val_end_ts).all()
+            assert (df_ref.index[loc0 + 1 : loc0 + 1 + spec.horizon] <= val_end_ts).all()
         for t0 in test_origins:
             loc0 = int(df_ref.index.get_loc(t0))
-            test_target_dates = df_ref.index[loc0 + 1 : loc0 + 1 + spec.horizon]
-            assert (test_target_dates > val_end_ts).all()
+            assert (df_ref.index[loc0 + 1 : loc0 + 1 + spec.horizon] > val_end_ts).all()
 
         sub_val = val_df[val_df["cadence"] == cad_id]
         assert (sub_val["n_val_origins"] == exp["n_val"]).all()
@@ -126,165 +213,402 @@ def test_split_boundaries_and_zero_val_test_overlap() -> None:
         assert sub_orig["t_stop"].iloc[-1] == exp["last_test_origin"]
         assert len(orig_df[orig_df["cadence"] == cad_id]) == exp["n_test"] * 2 * len(MODEL_SPECS)
 
+    # The weekly held-out targets are 66 complete weeks, i.e. 462 days (not 464).
+    spec, raw_df, _, test_origins = _load("weekly_2020_2026")
+    first_target = test_origins[0] + pd.Timedelta(weeks=1)
+    last_target = test_origins[-1] + pd.Timedelta(weeks=spec.horizon)
+    n_weeks = int((last_target - first_target).days // 7 + 1)
+    assert n_weeks == 66 and n_weeks * 7 == 462
 
-def test_summary_paired_stats_and_latex_match_per_origin_csv() -> None:
-    """Verify summary stats, Wilcoxon/HAC-DM tests, and TeX macros match raw origin CSV."""
-    val_df = pd.read_csv(VAL_CSV_PATH)
-    orig_df = pd.read_csv(ORIGIN_CSV_PATH)
-    sum_df = pd.read_csv(SUMMARY_CSV_PATH)
-    hz_df = pd.read_csv(HORIZON_CSV_PATH)
-    pair_df = pd.read_csv(PAIRED_CSV_PATH)
+
+# ---------------------------------------------------------------------------
+# Single-source consistency
+# ---------------------------------------------------------------------------
+
+
+def test_summary_paired_diagnostics_and_latex_match_per_origin_csv() -> None:
+    """Summary, paired tests, diagnostics, and macros regenerate from the per-origin CSV."""
+    val_df = _read_csv(VAL_CSV_PATH)
+    orig_df = _read_csv(ORIGIN_CSV_PATH)
+    sum_df = _read_csv(SUMMARY_CSV_PATH)
+    hz_df = _read_csv(HORIZON_CSV_PATH)
+    pair_df = _read_csv(PAIRED_CSV_PATH)
+    diag_df = _read_diag()
+    for col in ("var_path", "arima_order_cases", "arima_order_deaths"):
+        orig_df[col] = orig_df[col].fillna("").astype(str)
 
     recomputed_sum = summarize_per_origin(orig_df)
-    num_cols = [
-        c
-        for c in sum_df.columns
-        if c not in {"cadence", "target_type", "model_key", "model_label", "n_origins", "first_origin", "last_origin"}
-    ]
     assert list(sum_df["model_key"]) == list(recomputed_sum["model_key"])
-    for col in num_cols:
-        assert np.allclose(sum_df[col].to_numpy(dtype=float), recomputed_sum[col].to_numpy(dtype=float), rtol=1e-10, atol=1e-9)
+    for col in sum_df.select_dtypes(include="number").columns:
+        assert np.allclose(
+            sum_df[col].to_numpy(dtype=float),
+            recomputed_sum[col].to_numpy(dtype=float),
+            rtol=1e-10,
+            atol=1e-9,
+        ), col
 
-    for _, pr in pair_df.iterrows():
-        cad_id = str(pr["cadence"])
-        spec = CADENCE_CONFIGS[cad_id]
-        sub = orig_df[
-            (orig_df["cadence"] == cad_id) & (orig_df["target_type"] == str(pr["target_type"]))
-        ]
-        ref_s = (
-            sub[sub["model_key"] == str(pr["ref_model"])]
-            .sort_values("origin_idx")[str(pr["metric"])]
-            .to_numpy(dtype=float)
-        )
-        comp_s = (
-            sub[sub["model_key"] == str(pr["comp_model"])]
-            .sort_values("origin_idx")[str(pr["metric"])]
-            .to_numpy(dtype=float)
-        )
-        diff = comp_s - ref_s
-        w_stat, w_p = safe_wilcoxon(diff)
-        dm_stat, dm_p = bartlett_hac_dm_test(diff, lag_q=spec.overlap_lag_q)
-        assert np.isclose(float(pr["mean_diff"]), float(np.mean(diff)), rtol=1e-10, atol=1e-9)
-        assert np.isclose(float(pr["median_diff"]), float(np.median(diff)), rtol=1e-10, atol=1e-9)
-        assert np.isclose(float(pr["win_rate_pct"]), float(np.mean(diff > 0.0) * 100.0), rtol=1e-10, atol=1e-9)
-        assert np.isclose(float(pr["wilcoxon_stat"]), w_stat, rtol=1e-10, atol=1e-9)
-        assert np.isclose(float(pr["wilcoxon_p"]), w_p, rtol=1e-10, atol=1e-12)
-        assert np.isclose(float(pr["dm_stat"]), dm_stat, rtol=1e-10, atol=1e-9)
-        assert np.isclose(float(pr["dm_p"]), dm_p, rtol=1e-10, atol=1e-12)
+    recomputed_pair = compute_paired_tests(orig_df)
+    key_cols = ["cadence", "target_type", "ref_model", "comp_model", "metric", "dm_kernel"]
+    pd.testing.assert_frame_equal(pair_df[key_cols], recomputed_pair[key_cols])
+    assert list(pair_df["is_primary"].astype(bool)) == list(recomputed_pair["is_primary"])
+    for col in pair_df.select_dtypes(include="number").columns:
+        assert np.allclose(
+            pair_df[col].to_numpy(dtype=float),
+            recomputed_pair[col].to_numpy(dtype=float),
+            rtol=1e-9,
+            atol=1e-12,
+            equal_nan=True,
+        ), col
 
-    # Spot-check moving-block bootstrap CI reproducibility
-    spot = pair_df[
-        (pair_df["cadence"] == "daily_verified")
-        & (pair_df["target_type"] == "smooth")
-        & (pair_df["ref_model"] == "dynasir_stick_default")
-        & (pair_df["comp_model"] == "arima")
-        & (pair_df["metric"] == "smape_cases")
-    ].iloc[0]
-    sub_spot = orig_df[
-        (orig_df["cadence"] == "daily_verified") & (orig_df["target_type"] == "smooth")
-    ]
-    d_spot = (
-        sub_spot[sub_spot["model_key"] == "arima"].sort_values("origin_idx")["smape_cases"].to_numpy()
-        - sub_spot[sub_spot["model_key"] == "dynasir_stick_default"].sort_values("origin_idx")["smape_cases"].to_numpy()
+    recomputed_diag = compute_diagnostics(val_df, orig_df)
+    assert list(diag_df["key"]) == list(recomputed_diag["key"])
+    keep = ~diag_df["key"].isin(PROVENANCE_KEYS)
+    assert np.allclose(
+        diag_df.loc[keep, "value"].to_numpy(dtype=float),
+        recomputed_diag.loc[keep.to_numpy(), "value"].to_numpy(dtype=float),
+        rtol=1e-8,
+        atol=1e-9,
+        equal_nan=True,
     )
-    ci_lo, ci_hi = moving_block_bootstrap_ci(d_spot, block_len=CADENCE_CONFIGS["daily_verified"].block_boot_len)
-    assert np.isclose(float(spot["ci95_lo"]), ci_lo, rtol=1e-10, atol=1e-9)
-    assert np.isclose(float(spot["ci95_hi"]), ci_hi, rtol=1e-10, atol=1e-9)
+    assert list(diag_df.loc[keep, "text"]) == list(recomputed_diag.loc[keep.to_numpy(), "text"])
 
-    expected_tex = render_rolling_origin_latex(val_df, orig_df, sum_df, hz_df, pair_df)
+    expected_tex = render_rolling_origin_latex(val_df, orig_df, sum_df, hz_df, pair_df, diag_df)
     assert LATEX_PATH.read_text(encoding="utf-8") == expected_tex
 
 
-def test_live_causality_and_origin_csv_parity() -> None:
-    """Verify live 10x post-origin perturbation invariance and exact per-origin CSV parity."""
-    orig_df = pd.read_csv(ORIGIN_CSV_PATH)
+def test_primary_family_definition_and_holm_adjustment() -> None:
+    """The Holm family is the 36 designated tests and is adjusted correctly."""
+    pair_df = _read_csv(PAIRED_CSV_PATH)
+    prim = pair_df[pair_df["is_primary"].astype(bool)]
+    assert len(prim) == len(PRIMARY_COMPARISONS) * len(PRIMARY_PANELS) * len(PRIMARY_METRICS) == 36
+    assert set(zip(prim["cadence"], prim["target_type"])) == set(PRIMARY_PANELS)
+    assert set(zip(prim["ref_model"], prim["comp_model"])) == set(PRIMARY_COMPARISONS)
+    assert np.allclose(prim["dm_p_holm"], holm_adjust(prim["dm_p"].to_numpy()), rtol=1e-12)
+    assert (prim["dm_p_holm"] >= prim["dm_p"] - 1e-15).all()
+    # No comparison with cumulative persistence (sMAPE is 200% by construction).
+    assert "naive" not in set(pair_df["comp_model"]) | set(pair_df["ref_model"])
 
-    for cad_id, spec in CADENCE_CONFIGS.items():
-        raw_df = load_frozen_owid(spec.iso_code, spec.loader_cadence, end_date=spec.end_date, verify=True)
-        df_ref_full, _ = reconstruct_stage1_custom(raw_df, spec, "stock_indep_logit", spec.w_ref)
-        _, test_origins = build_origins(df_ref_full.index, spec)
+
+# ---------------------------------------------------------------------------
+# Inference functions
+# ---------------------------------------------------------------------------
+
+
+def test_hln_dm_rectangular_kernel_matches_closed_form() -> None:
+    """HLN statistic equals the textbook formula with the rectangular kernel."""
+    rng = np.random.default_rng(7)
+    d = rng.normal(0.4, 1.0, size=63)
+    for k in range(1, 63):  # induce positive serial dependence
+        d[k] += 0.6 * (d[k - 1] - 0.4)
+    q = 3
+    n = len(d)
+    u = d - d.mean()
+    gam = [float(np.dot(u[k:], u[: n - k]) / n) for k in range(q + 1)]
+    v_rect = gam[0] + 2.0 * sum(gam[1:])
+    h = q + 1
+    stat = math.sqrt((n + 1 - 2 * h + h * (h - 1) / n) / n) * d.mean() / math.sqrt(v_rect / n)
+    p_val = 2.0 * stats.t.sf(abs(stat), df=n - 1)
+
+    got_stat, got_p, kernel = hln_dm_test(d, lag_q=q)
+    assert kernel == "rectangular"
+    assert np.isclose(got_stat, stat, rtol=1e-12)
+    assert np.isclose(got_p, p_val, rtol=1e-12)
+
+    # Bartlett weights at the same truncation understate the variance under
+    # positive dependence, which is why they are not paired with the HLN factor.
+    v_bart = gam[0] + 2.0 * sum((1.0 - k / (q + 1)) * gam[k] for k in range(1, q + 1))
+    assert v_bart < v_rect
+
+    # The wider-window Bartlett sensitivity test uses bandwidth q + floor(4 (n/100)^(2/9)).
+    s_stat, s_p, bw = bartlett_dm_sensitivity(d, lag_q=q)
+    assert bw == bartlett_bandwidth(n, q) == 6
+    assert bartlett_bandwidth(33, 1) == 4
+    assert np.isfinite(s_stat) and 0.0 <= s_p <= 1.0
+
+
+def test_hln_dm_falls_back_to_bartlett_when_rectangular_variance_is_negative() -> None:
+    """A strongly negatively autocorrelated series triggers the flagged fallback."""
+    d = np.array([1.0, -1.0] * 16 + [1.0]) + 0.2
+    stat, p_val, kernel = hln_dm_test(d, lag_q=1)
+    assert kernel == "bartlett_fallback"
+    assert np.isfinite(stat) and 0.0 <= p_val <= 1.0
+
+    stat0, p0, kernel0 = hln_dm_test(np.zeros(33), lag_q=1)
+    assert (stat0, p0, kernel0) == (0.0, 1.0, "degenerate")
+
+
+def test_holm_block_length_bootstrap_and_tie_rule() -> None:
+    """Holm step-down values, block lengths, bootstrap coverage, and the tie rule."""
+    adj = holm_adjust(np.array([0.01, 0.04, 0.03, 0.5]))
+    assert np.allclose(adj, [0.04, 0.09, 0.09, 0.5])
+    assert np.allclose(holm_adjust(np.array([0.9, 0.8])), [1.0, 1.0])
+
+    assert default_block_length(33) == 7
+    assert default_block_length(63) == 8
+
+    const = np.full(33, 2.5)
+    assert moving_block_bootstrap_ci(const) == (2.5, 2.5)
+    rng = np.random.default_rng(3)
+    d = rng.normal(1.0, 1.0, size=63)
+    lo, hi = moving_block_bootstrap_ci(d)
+    assert lo < d.mean() < hi
+    assert moving_block_bootstrap_ci(d) == (lo, hi)  # seeded, deterministic
+
+    # Ties count for neither model: strict win rate plus a separate tie rate.
+    rows = []
+    for cad_id in CADENCE_CONFIGS:
+        for ttype in ("smooth", "raw"):
+            for mkey, _ in MODEL_SPECS:
+                for o_idx in range(12):
+                    val = 10.0 if mkey != "arima" else 10.0 + (o_idx % 3 == 0) - (o_idx % 3 == 1)
+                    rows.append(
+                        {
+                            "cadence": cad_id,
+                            "target_type": ttype,
+                            "model_key": mkey,
+                            "origin_idx": o_idx,
+                            "smape_cases": val,
+                            "smape_deaths": val,
+                            "mae_cases": val,
+                            "mae_deaths": val,
+                        }
+                    )
+    paired = compute_paired_tests(pd.DataFrame(rows))
+    row = paired[
+        (paired["ref_model"] == "dynasir_stick_tuned")
+        & (paired["comp_model"] == "arima")
+        & (paired["metric"] == "smape_cases")
+    ].iloc[0]
+    assert np.isclose(row["win_rate_pct"], 100.0 / 3.0)
+    assert np.isclose(row["tie_rate_pct"], 100.0 / 3.0)
+
+
+# ---------------------------------------------------------------------------
+# Causality: production path, power, and negative control
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
+def test_all_models_invariant_to_post_origin_perturbation(cad_id: str) -> None:
+    """Every model, through the production entry point, ignores post-origin data.
+
+    The full original and the full 10x-perturbed frames are passed untruncated.
+    All nine models are checked at the first held-out origin; the four DynaSIR
+    configurations (default and validation-tuned windows and lags) are checked
+    at four further origins spread over the held-out span.
+    """
+    spec, raw_df, _, test_origins = _load(cad_id)
+    best = _committed_best_params(cad_id)
+
+    checked = assert_post_origin_invariance(
+        spec, raw_df, test_origins[0], best_params=best, include_baselines=True
+    )
+    assert set(checked) == {k for k, _ in MODEL_SPECS}
+
+    n = len(test_origins)
+    for idx in (n // 4, n // 2, (3 * n) // 4, n - 1):
+        checked = assert_post_origin_invariance(
+            spec, raw_df, test_origins[idx], best_params=best, include_baselines=False
+        )
+        assert set(checked) == set(rob.DYNASIR_VARIANTS)
+
+
+@pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
+def test_perturbation_check_has_power(cad_id: str) -> None:
+    """Changing the origin-day observation changes every DynaSIR forecast."""
+    spec, raw_df, _, test_origins = _load(cad_id)
+    t0 = test_origins[len(test_origins) // 2]
+    raw_mod = raw_df.copy()
+    prev = raw_df.index[raw_df.index.get_loc(t0) - 1]
+    for col in ("C", "D"):
+        step = float(raw_df.loc[t0, col] - raw_df.loc[prev, col])
+        raw_mod.loc[raw_mod.index >= t0, col] += 0.25 * step
+    base = forecast_all_models(raw_df, t0, spec, None, include_baselines=False)
+    mod = forecast_all_models(raw_mod, t0, spec, None, include_baselines=False)
+    for key in base:
+        assert not np.array_equal(base[key][2], mod[key][2]), key
+
+
+@pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
+def test_leak_detector_negative_control(cad_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An injected one-step look-ahead in the truncation makes the check fail."""
+    spec, raw_df, _, test_origins = _load(cad_id)
+    t0 = test_origins[len(test_origins) // 2]
+
+    # Sanity: the unmodified pipeline passes.
+    assert_post_origin_invariance(spec, raw_df, t0, best_params=None, include_baselines=False)
+
+    def leaky_truncate(raw: pd.DataFrame, t_stop: pd.Timestamp) -> pd.DataFrame:
+        loc = int(raw.index.get_loc(pd.Timestamp(t_stop)))
+        return raw.iloc[: loc + 2].copy()  # off by one: includes t0 + 1 step
+
+    monkeypatch.setattr(rob, "truncate_raw", leaky_truncate)
+    with pytest.raises(RuntimeError, match="Post-origin leakage detected"):
+        assert_post_origin_invariance(spec, raw_df, t0, best_params=None, include_baselines=False)
+
+
+@pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
+def test_validation_selection_is_blind_to_the_test_span(cad_id: str) -> None:
+    """Perturbing every record after the validation boundary leaves validation unchanged.
+
+    ``run_validation_grid`` receives the full frames; its forecasts and its
+    raw and smoothed validation targets must depend only on records at or
+    before ``val_end``. A reduced grid and the last four validation origins
+    keep the test fast while exercising the same code path.
+    """
+    spec, raw_df, val_origins, _ = _load(cad_id)
+    small = dataclasses.replace(
+        spec, w_grid=(spec.w_grid[0], spec.w_ref), max_lag_grid=(1, rob.DEFAULT_MAX_LAG)
+    )
+    origins = val_origins[-4:]
+    raw_pert = perturb_post_origin(raw_df, pd.Timestamp(spec.val_end))
+    assert not raw_pert.loc[raw_pert.index > pd.Timestamp(spec.val_end)].equals(
+        raw_df.loc[raw_df.index > pd.Timestamp(spec.val_end)]
+    )
+
+    def run(frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, tuple[int, int]]]:
+        ref = rob.preprocess_data(frame, window=small.w_ref, frequency=small.freq).copy()
+        return run_validation_grid(small, frame, ref, origins)
+
+    grid_a, best_a = run(raw_df)
+    grid_b, best_b = run(raw_pert)
+    pd.testing.assert_frame_equal(grid_a, grid_b, check_exact=True)
+    assert best_a == best_b
+
+
+def test_stock_parity_and_csv_parity_at_first_origin() -> None:
+    """Library parity at the first origin and agreement with the committed CSV."""
+    orig_df = _read_csv(ORIGIN_CSV_PATH)
+    for cad_id in CADENCE_CONFIGS:
+        spec, raw_df, _, test_origins = _load(cad_id)
         t0 = test_origins[0]
-        t0_str = t0.strftime("%Y-%m-%d")
-
-        # Stock Model(..., stop=t0) parity + DynaSIR perturbation invariance
         verify_stock_parity_and_causality(spec, raw_df, t0)
 
-        # Build 10x post-origin perturbed frame
-        raw_pert = raw_df.copy()
-        post_mask = raw_pert.index > t0
-        for col in ("C", "D"):
-            base_v = float(raw_df.loc[t0, col])
-            raw_pert.loc[post_mask, col] = base_v + 10.0 * (raw_df.loc[post_mask, col] - base_v)
-
-        raw_tr = raw_df.loc[raw_df.index <= t0].copy()
-        raw_ptr = raw_pert.loc[raw_pert.index <= t0].copy()
-
-        # Verify naive and linear_trend are strictly invariant on both cadences
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            fit_orig = DataContainer(raw_tr, window=spec.w_ref).data[["C", "D", "I", "R", "N"]].dropna()
-            fit_pert = DataContainer(raw_ptr, window=spec.w_ref).data[["C", "D", "I", "R", "N"]].dropna()
-        pd.testing.assert_frame_equal(fit_orig, fit_pert)
-
-        # Verify weekly ARIMA invariance under 10x future perturbation (fast <5s on weekly series)
-        if cad_id == "weekly_2020_2026":
-            inc_orig = np.maximum(np.diff(fit_orig["C"].to_numpy(dtype=float)), 0.0)
-            inc_pert = np.maximum(np.diff(fit_pert["C"].to_numpy(dtype=float)), 0.0)
-            f_orig, o_orig, _ = _fit_best_arima_incidence(inc_orig)
-            f_pert, o_pert, _ = _fit_best_arima_incidence(inc_pert)
-            assert o_orig == o_pert
-            assert np.array_equal(f_orig.forecast(steps=spec.horizon), f_pert.forecast(steps=spec.horizon))
-
-        # Check live DynaSIR scores against saved rolling_origin_per_origin.csv
-        loc0 = int(df_ref_full.index.get_loc(t0))
-        obs_c = _backward_increments(
-            df_ref_full["C"].iloc[loc0 + 1 : loc0 + 1 + spec.horizon].to_numpy(dtype=float),
-            float(df_ref_full["C"].iloc[loc0]),
-        )
-        obs_d = _backward_increments(
-            df_ref_full["D"].iloc[loc0 + 1 : loc0 + 1 + spec.horizon].to_numpy(dtype=float),
-            float(df_ref_full["D"].iloc[loc0]),
-        )
-        for mkey, var in (
-            ("dynasir_stock_default", "stock_indep_logit"),
-            ("dynasir_stick_default", "stickbreaking_log_alpha"),
-        ):
-            _, _, pred_c, pred_d, _ = forecast_var_from_stage1(
-                *reconstruct_stage1_custom(raw_tr, spec, var, spec.w_ref),
-                spec,
-                var,
-                DEFAULT_MAX_LAG,
-            )
+        obs_c, obs_d = rob._smoothed_targets_at(spec, raw_df, t0)
+        preds = forecast_all_models(raw_df, t0, spec, None, include_baselines=False)
+        for mkey in ("dynasir_stock_default", "dynasir_stick_default"):
+            _, _, pred_c, pred_d, info = preds[mkey]
+            assert info["var_path"] == "full_var"
             mc = _compute_metrics(obs_c, pred_c)
             md = _compute_metrics(obs_d, pred_d)
             row = orig_df[
                 (orig_df["cadence"] == cad_id)
                 & (orig_df["target_type"] == "smooth")
                 & (orig_df["model_key"] == mkey)
-                & (orig_df["t_stop"] == t0_str)
+                & (orig_df["t_stop"] == t0.strftime("%Y-%m-%d"))
             ].iloc[0]
-            assert np.isclose(mc["smape"], float(row["smape_cases"]), rtol=PARITY_REL_TOL, atol=1e-9)
-            assert np.isclose(md["smape"], float(row["smape_deaths"]), rtol=PARITY_REL_TOL, atol=1e-9)
-            assert np.isclose(mc["mae"], float(row["mae_cases"]), rtol=PARITY_REL_TOL, atol=1e-9)
-            assert np.isclose(md["mae"], float(row["mae_deaths"]), rtol=PARITY_REL_TOL, atol=1e-9)
+            for got, col in (
+                (mc["smape"], "smape_cases"),
+                (md["smape"], "smape_deaths"),
+                (mc["mae"], "mae_cases"),
+                (md["mae"], "mae_deaths"),
+            ):
+                assert np.isclose(got, float(row[col]), rtol=PARITY_REL_TOL, atol=1e-9), (mkey, col)
 
 
-def test_manuscript_and_si_wiring_and_symbol_discipline() -> None:
-    """Confirm article.tex and SI load rolling-origin artifacts and keep K distinct from M."""
+# ---------------------------------------------------------------------------
+# Stage 2 fallback branches and the reference ARIMA
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("variant", ["stock_indep_logit", "stickbreaking_log_alpha"])
+def test_var_fallback_branches_are_recorded_and_finite(variant: str) -> None:
+    """Constant latent columns are held and the path taken is reported."""
+    spec, raw_df, _, test_origins = _load("weekly_2020_2026")
+    raw_tr = truncate_raw(raw_df, test_origins[0])
+    df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, variant, spec.w_ref)
+    cols = list(fit_df.columns)
+
+    full = forecast_var_from_stage1(df_tr, fit_df, spec, variant, 3)
+    assert full[4]["var_path"] == "full_var"
+    assert full[4]["selected_lag"] <= full[4]["lag_bound"] == 3
+
+    expected_paths = {1: "partial_var", 2: "autoreg", 3: "constant"}
+    for n_const, path in expected_paths.items():
+        mod = fit_df.copy()
+        for col in cols[:n_const]:
+            mod[col] = float(fit_df[col].iloc[-1])
+        # A near-constant column (below the tolerance) is treated like a constant one.
+        mod.iloc[0, 0] += 0.5 * rob.MIN_LATENT_COL_STD
+        _, _, pred_c, pred_d, info = forecast_var_from_stage1(df_tr, mod, spec, variant, 3)
+        assert info["var_path"] == path
+        assert pred_c.shape == pred_d.shape == (spec.horizon,)
+        assert np.isfinite(pred_c).all() and np.isfinite(pred_d).all()
+        if path == "constant":
+            assert info["selected_lag"] == 0
+
+
+def test_reference_arima_differences_log_incidence() -> None:
+    """The reference ARIMA follows the recent level; ARMA on levels reverts to the mean."""
+    rng = np.random.default_rng(11)
+    t = np.arange(240)
+    level = 2.0e6 * np.exp(-t / 40.0) + 3.0e4  # early peak, long low tail
+    inc = level * np.exp(rng.normal(0.0, 0.05, size=len(t)))
+
+    fit, order, aic, n_bad = fit_best_arima_logdiff(inc)
+    assert order[1] == 1 and np.isfinite(aic) and n_bad >= 0
+    f_log = np.expm1(np.asarray(fit.forecast(steps=4), dtype=float))
+    assert np.all(np.abs(f_log / inc[-1] - 1.0) < 0.5)
+
+    legacy_fit, _, _ = rob._fit_best_arima_incidence(inc)
+    f_lvl = np.asarray(legacy_fit.forecast(steps=4), dtype=float)
+    # The stationary specification is pulled toward the full-history mean.
+    assert f_lvl[-1] > f_log[-1]
+
+    with pytest.raises(RuntimeError):
+        fit_best_arima_logdiff(np.ones(5))
+
+
+# ---------------------------------------------------------------------------
+# Manuscript wiring
+# ---------------------------------------------------------------------------
+
+
+def test_manuscript_and_si_wiring_and_claims_discipline() -> None:
+    """Both TeX sources load the macros, define every macro they use, and avoid stale claims."""
     article_tex = (REPO_ROOT / "paper" / "article.tex").read_text(encoding="utf-8")
     si_tex = (REPO_ROOT / "paper" / "supplementary_information.tex").read_text(encoding="utf-8")
+    macros_tex = LATEX_PATH.read_text(encoding="utf-8")
 
-    assert r"\input{generated/rolling_origin_metrics.tex}" in article_tex
+    for tex in (article_tex, si_tex):
+        assert r"\input{generated/rolling_origin_metrics.tex}" in tex
     assert r"\RollingOriginMainTableRows" in article_tex
     assert r"\label{tab:rolling_origin}" in article_tex
+    for needle in (
+        "Supplementary Table S10",
+        "Supplementary Table S11",
+        "Supplementary Table S12",
+        "Supplementary Fig. S9",
+        "rolling_origin_benchmark.py",
+        "rolling_origin_evaluation.png",
+        r"\RollingOriginPairedTestsRows",
+    ):
+        assert needle in si_tex, needle
 
-    assert r"\input{generated/rolling_origin_metrics.tex}" in si_tex
-    assert "Supplementary Table S10" in si_tex
-    assert "Supplementary Table S11" in si_tex
-    assert "Supplementary Fig. S9" in si_tex
-    assert "rolling_origin_benchmark.py" in si_tex
-    assert "rolling_origin_evaluation.png" in si_tex
+    # Every rolling-origin macro used in the sources is defined by the generator.
+    import re
 
-    assert r"$M = \Roll" not in article_tex
-    assert r"$M = \Roll" not in si_tex
+    defined = set(re.findall(r"\\newcommand\{\\(Roll[A-Za-z]+)\}", macros_tex))
+    for name, tex in (("article", article_tex), ("si", si_tex)):
+        used = set(re.findall(r"\\(Roll[A-Za-z]+)", tex))
+        assert used <= defined, f"{name}: undefined macros {sorted(used - defined)}"
 
+    # K (origins) stays distinct from M (Monte Carlo replicates).
+    for tex in (article_tex, si_tex):
+        assert r"$M = \Roll" not in tex
+        assert r"M = \Roll" not in tex
+
+    # Claims the review found unsupported must not reappear.
+    rolling_start = article_tex.index("Rolling-Origin Protocol")
+    rolling_text = article_tex[rolling_start:]
+    for stale in (
+        "target-neutral",
+        "all 464",
+        "becomes decisive",
+        "dominating",
+        "all tested extrapolative comparators",
+        "enables accurate",
+        "Naive Persistence, and Linear Trend on both outcomes",
+    ):
+        assert stale not in rolling_text, stale
+        assert stale not in si_tex, stale

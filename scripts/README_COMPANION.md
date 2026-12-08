@@ -13,11 +13,13 @@ This directory contains reproducible benchmark and analysis scripts that support
 **What it does**:
 - Loads COVID-19 data from Our World in Data
 - Uses an 80/20 train split with a fixed 12-step held-out evaluation horizon
-- Fits four baselines:
+- Fits the reference baselines:
   - Static SIRD (constant parameters, least-squares fit)
-  - Naive persistence (last observed value carried forward)
+  - Naive persistence (last observed cumulative value carried forward, zero incidence)
   - Linear trend extrapolation
-  - ARIMA incidence (AIC-selected ARIMA models on daily increments)
+  - ARIMA incidence (`arima`): AIC-selected ARIMA(p,1,q), p,q <= 3, on `log1p` of the smoothed increments, the same specification as the rolling-origin harness (Issue `#11`)
+  - ARMA on levels (`arma_levels`, legacy specification): the stationary ARMA(p,0,q) with a constant on untransformed increments that earlier versions reported as ARIMA incidence; kept as a labelled row for traceability
+  - Incidence persistence from raw increments at or before the training endpoint: last observed (`persist_last`), 7-day mean (`persist_mean`), and 7-day seasonal naive (`seasonal_naive`) (Issue `#11`)
 - Fits dynamic SIRD (dynasir inverse problem + VAR forecasting)
 - Computes metrics: MAE, RMSE, MAPE for confirmed cases and deaths
 - Computes dynamic 95% interval coverage (cases, deaths)
@@ -129,8 +131,9 @@ python sensitivity_diagnostics.py
 **What it does**:
 - Truncates raw records to `t <= t_0` at a single point (`truncate_raw`) before any smoothing, Stage 1 reconstruction, VAR fit, or baseline fit, and checks parity with stock `dynasir` at the first origin of each cadence. Causality is tested in `tests/test_rolling_origin.py` by passing untruncated original and perturbed frames through the production entry point, with a negative control (an injected one-step look-ahead must make the check fail)
 - Selects `window` and `max_lag` on pre-test validation origins by raw-target mean sMAPE (`33` daily and `63` weekly validation origins). Raw-target selection favours short windows by construction
-- Evaluates `stickbreaking_log_alpha` and stock `dynasir` (default and validation-tuned) against ARIMA(p,1,q) on log incidence, Static SIRD, Linear Trend, and cumulative persistence (zero incidence, sMAPE 200% by construction) across `33` daily and `63` weekly held-out origins, on smoothed and raw OWID incident targets. The stationary ARMA-on-levels specification of Table 1 is kept as `arma_levels` for continuity; it reverts to the full-history mean and is not a fair comparator after 2023. No comparator carries recent raw incidence forward (scoped to Issue `#11`)
-- Computes horizon-by-horizon errors and paired comparisons: Harvey-Leybourne-Newbold modified Diebold-Mariano tests with the rectangular kernel at the overlap order, Holm-adjusted within a primary family of 36 tests fixed in code (not pre-registered), a wider-window Bartlett sensitivity p-value, moving-block bootstrap 95% intervals (block length `ceil(2 K^(1/3))`), and descriptive Wilcoxon signed-rank p-values (the test assumes independent differentials)
+- Evaluates `stickbreaking_log_alpha` and stock `dynasir` (default and validation-tuned) against ARIMA(p,1,q) on log incidence, Static SIRD, Linear Trend, and cumulative persistence (zero incidence, sMAPE 200% by construction) across `33` daily and `63` weekly held-out origins, on smoothed and raw OWID incident targets. The stationary ARMA-on-levels specification of Table 1 is kept as `arma_levels` for continuity; it reverts to the full-history mean and is not a fair comparator after 2023.
+- Adds the Issue `#11` comparators on the same origins and targets (`R3.4`, Editor concern 3). Incidence persistence from raw increments at or before `t_0`: last observed increment (`persist_last`), trailing mean over 7 days or 4 weeks (`persist_mean`; on the daily cadence this equals the last causally smoothed increment at `w_ref = 7`), and the 7-day seasonal naive forecast (`seasonal_naive`, daily cadence only). Constant-rate DynaSIR ablation: the Stage 1 rates of the validation-tuned stick-breaking configuration held constant over the horizon, either the last estimate (`dynasir_const_last`) or the trailing mean over 7 days or 4 weeks on the natural rate scale (`dynasir_const_mean`), with no Stage 2 VAR. Against the VAR model the ablation isolates Stage 2; against Static SIRD it isolates Stage 1 rate tracking
+- Computes horizon-by-horizon errors and paired comparisons: Harvey-Leybourne-Newbold modified Diebold-Mariano tests with the rectangular kernel at the overlap order, Holm-adjusted within a primary family of 74 tests fixed in code (not pre-registered; 36 from Issue `#10` and 38 from Issue `#11`, adjusted together), a wider-window Bartlett sensitivity p-value, moving-block bootstrap 95% intervals (block length `ceil(2 K^(1/3))`), and descriptive Wilcoxon signed-rank p-values (the test assumes independent differentials)
 - Writes `rolling_origin_diagnostics.csv`: platform and library versions, AIC-lag-at-bound share, VAR fallback and optimizer non-convergence counts, concentration of mean MAE in single origins, and the reporting-dump origin that dominates the tuned-stock death error
 
 **Usage**:

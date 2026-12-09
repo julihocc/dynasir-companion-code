@@ -63,6 +63,7 @@ from probabilistic_rolling_benchmark import (  # noqa: E402
 from rolling_origin_benchmark import (  # noqa: E402
     CADENCE_CONFIGS,
     build_origins,
+    forecast_var_from_stage1,
     holm_adjust,
     perturb_post_origin,
     preprocess_data,
@@ -306,6 +307,74 @@ def test_simulate_latent_paths_handles_rank_deficient_covariance() -> None:
     )
     with pytest.raises(ValueError, match="not positive semidefinite"):
         simulate_latent_paths(bad_proc, 5, 10, np.random.default_rng(7))
+
+
+def test_stage2_fallback_branches_zero_noise_parity_with_harness() -> None:
+    """full_var (k_ar=0), partial_var, autoreg, and constant branches match the harness."""
+    df_tr = pd.DataFrame(
+        {
+            "S": [9.9e5],
+            "I": [2.0e3],
+            "R": [7.8e3],
+            "D": [200.0],
+            "N": [1.0e6],
+            "C": [1.0e4],
+        },
+        index=pd.DatetimeIndex([pd.Timestamp("2022-06-01")]),
+    )
+    row0 = df_tr.loc[df_tr.index[-1]]
+    spec = CADENCE_CONFIGS["weekly_2020_2026"]
+    variant = TUNED_VARIANT
+    rng = np.random.default_rng(0)
+    base_noise = rng.normal(0.0, 0.05, size=(100, 3)) + np.array([[-2.5, -2.5, -4.0]])
+    idx = pd.date_range(end="2022-05-25", periods=100, freq="W-SUN")
+
+    cases: list[tuple[str, dict[str, float], int | None]] = [
+        ("full_var", {}, 0),
+        ("partial_var", {"omega": -4.0}, None),
+        ("autoreg", {"rho": -2.5, "omega": -4.0}, 2),
+        ("constant", {"log_alpha": -2.5, "rho": -2.5, "omega": -4.0}, 0),
+    ]
+    for expected_path, overrides, expected_k_ar in cases:
+        fit_df = pd.DataFrame(base_noise.copy(), index=idx, columns=["log_alpha", "rho", "omega"])
+        for col, val in overrides.items():
+            fit_df[col] = val
+
+        proc = prb.fit_latent_process(fit_df, 2)
+        assert proc.var_path == expected_path
+        if expected_k_ar is not None:
+            assert proc.k_ar == expected_k_ar
+
+        _, _, pt_c, pt_d, info = forecast_var_from_stage1(df_tr, fit_df, spec, variant, 2)
+        assert proc.var_path == info["var_path"]
+        assert proc.k_ar == info["selected_lag"]
+
+        z0 = simulate_latent_paths(proc, spec.horizon, 1, rng=None)
+        a0, b0, g0 = prb._latent_paths_to_rates(z0, proc.cols, variant)
+        c0, d0, _ = prb._integrate_paths(row0, a0, b0, g0, variant)
+        for sim_arr, ref_arr in ((c0[0], pt_c), (d0[0], pt_d)):
+            rel = float(np.max(np.abs(sim_arr - ref_arr) / np.maximum(np.abs(ref_arr), 1.0)))
+            assert rel <= prb.MC_PARITY_REL_TOL
+
+        sim = simulate_incident_paths(
+            df_tr, fit_df, spec, variant, 2, 25, np.random.default_rng(11)
+        )
+        assert sim["paths_cases"].shape == (25, spec.horizon)
+        assert np.isfinite(sim["paths_cases"]).all() and (sim["paths_cases"] >= 0.0).all()
+        assert np.isfinite(sim["paths_deaths"]).all() and (sim["paths_deaths"] >= 0.0).all()
+
+        z_stoch = simulate_latent_paths(proc, spec.horizon, 20, rng=np.random.default_rng(9))
+        if expected_path == "partial_var":
+            assert np.all(z_stoch[:, :, 2] == -4.0)
+            assert float(np.std(z_stoch[:, :, 0])) > 0.0
+            assert float(np.std(z_stoch[:, :, 1])) > 0.0
+        elif expected_path == "autoreg":
+            assert np.all(z_stoch[:, :, 1] == -2.5)
+            assert np.all(z_stoch[:, :, 2] == -4.0)
+            assert float(np.std(z_stoch[:, :, 0])) > 0.0
+        elif expected_path == "constant":
+            z_zero = simulate_latent_paths(proc, spec.horizon, 20, rng=None)
+            assert np.array_equal(z_stoch, z_zero)
 
 
 def test_render_probabilistic_latex_marks_bartlett_fallback() -> None:
@@ -670,6 +739,11 @@ def test_manuscript_wiring_and_single_percentile_definition() -> None:
     assert "single_origin_mc_bands.csv" in fig_script
     assert "Scenario Band" not in fig_script
     assert "27-Scenario Ensemble Mean" not in fig_script
+
+    assert prb._fmt_signed(-0.004, 2) == "$0.00$"
+    assert prb._fmt_signed(-0.0004, 3) == "$0.000$"
+    assert r"$-0.00$" not in macros_tex
+    assert r"$-0.000$" not in macros_tex
 
 
 def test_reported_interval_claims_hold_in_the_committed_results() -> None:

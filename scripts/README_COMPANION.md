@@ -174,7 +174,9 @@ python probabilistic_rolling_benchmark.py                  # base forecasts at 1
 python probabilistic_rolling_benchmark.py --stage render   # rebuild tables, macros, and figure from the committed base CSVs
 ```
 
-A full run takes about five minutes on four cores. Random streams are seeded per cadence, split, and origin, so results do not depend on `--workers`. Run it before `regenerate_main_figures.py`, which reads `single_origin_mc_bands.csv`.
+A full run takes about five minutes on four cores. Random streams are seeded per cadence, split, and origin, so results do not depend on `--workers`. `regenerate_main_figures.py` reads `single_origin_mc_bands.csv` (and lazily generates it via `run_single_origin_mc()` in under a second if missing, though running `probabilistic_rolling_benchmark.py` first produces the complete artifact set).
+
+**Reproducibility**: DynaSIR VAR-MC and incidence-persistence rows in `probabilistic_base_forecasts.csv` reproduce across platforms up to BLAS floating-point tolerances (with RNG streams seeded per cadence, split, and origin independent of `--workers`). By contrast, `--stage all` ARIMA rows depend on `statsmodels`'s numerical likelihood optimizer and can vary slightly across platforms; `--stage render` rebuilds all derived CSVs, LaTeX macros, and `probabilistic_evaluation.png` deterministically across platforms from the committed base CSVs.
 
 **Output** (`paper/companion_figures/probabilistic/`):
 - `probabilistic_base_forecasts.csv`: point forecasts and model quantiles at every validation and test origin (the only file that requires model fitting)

@@ -253,6 +253,26 @@ def fit_latent_process(fit_df: pd.DataFrame, max_lag: int) -> LatentProcess:
     )
 
 
+def _covariance_factor(sigma_u: np.ndarray) -> np.ndarray:
+    """Matrix factor ``L`` with ``L @ L.T == sigma_u`` for Gaussian draws.
+
+    Uses ``np.linalg.cholesky`` directly when ``sigma_u`` is strictly positive
+    definite (preserving bit-identical draws) and falls back to a clamped
+    symmetric eigendecomposition when near-collinear rate columns make
+    ``sigma_u`` positive semidefinite.
+    """
+    arr = np.asarray(sigma_u, dtype=float)
+    try:
+        return np.linalg.cholesky(arr)
+    except np.linalg.LinAlgError:
+        sym = 0.5 * (arr + arr.T)
+        eigvals, eigvecs = np.linalg.eigh(sym)
+        scale = max(float(np.max(np.abs(eigvals))), 1.0)
+        if float(np.min(eigvals)) < -1e-8 * scale:
+            raise ValueError(f"Innovation covariance is not positive semidefinite: {eigvals}")
+        return eigvecs * np.sqrt(np.maximum(eigvals, 0.0))[None, :]
+
+
 def simulate_latent_paths(
     proc: LatentProcess,
     steps: int,
@@ -278,7 +298,7 @@ def simulate_latent_paths(
     if rng is None:
         chol = np.zeros((k, k))
     else:
-        chol = np.linalg.cholesky(proc.sigma_u)
+        chol = _covariance_factor(proc.sigma_u)
     hist = np.repeat(proc.history[None, :, :], n_paths, axis=0)  # (n_paths, p, k)
     var_pos = [col_pos[c] for c in proc.varying_cols]
     for h in range(steps):
@@ -374,7 +394,7 @@ def simulate_incident_paths(
 
     z0 = simulate_latent_paths(proc, spec.horizon, 1, rng=None)
     a0, b0, g0 = _latent_paths_to_rates(z0, proc.cols, variant)
-    c0, d0, _ = _integrate_paths(row0, a0, b0, g0, variant)
+    c0, d0, act0 = _integrate_paths(row0, a0, b0, g0, variant)
     for name, sim, ref in (("cases", c0[0], pt_c), ("deaths", d0[0], pt_d)):
         rel = float(np.max(np.abs(sim - ref) / np.maximum(np.abs(ref), 1.0)))
         if rel > MC_PARITY_REL_TOL:
@@ -389,6 +409,7 @@ def simulate_incident_paths(
     return {
         "point_cases": np.asarray(pt_c, dtype=float),
         "point_deaths": np.asarray(pt_d, dtype=float),
+        "point_active": np.asarray(act0[0], dtype=float),
         "paths_cases": inc_c,
         "paths_deaths": inc_d,
         "paths_active": act_i,
@@ -668,7 +689,8 @@ def conformal_quantile(scores: np.ndarray, alpha: float) -> float:
     """
     s = np.sort(np.asarray(scores, dtype=float))
     n = len(s)
-    rank = int(math.ceil((n + 1) * (1.0 - float(alpha)) - 1e-9))
+    tol = 12.0 * float(np.finfo(float).eps) * float(n + 1)
+    rank = int(math.ceil((n + 1) * (1.0 - float(alpha)) - tol))
     if n == 0 or rank > n:
         return math.inf
     return float(s[max(rank, 1) - 1])
@@ -788,9 +810,12 @@ def build_intervals(base_df: pd.DataFrame) -> pd.DataFrame:
                     rec[f"lower_{tag}"] = lo
                     rec[f"upper_{tag}"] = hi
                 # Each level is calibrated on its own, so a wider nominal level can
-                # come out narrower. Nest the intervals from the inside out: an outer
-                # interval is extended to contain the next inner one, never shrunk.
-                inner_lo, inner_hi = math.inf, -math.inf
+                # come out narrower. Anchor at the predictive median and nest from the
+                # inside out so lower_95 <= lower_80 <= lower_50 <= median <= upper_50
+                # <= upper_80 <= upper_95 always holds, even when negative CQR scores
+                # narrow an asymmetric [q250, q750] interval.
+                med_val = float(rec["median"])
+                inner_lo, inner_hi = med_val, med_val
                 for alpha in sorted(INTERVAL_ALPHAS, reverse=True):
                     tag = _alpha_tag(alpha)
                     inner_lo = min(float(rec[f"lower_{tag}"]), inner_lo)
@@ -1021,21 +1046,33 @@ SHIFT_LEVELS: tuple[float, ...] = (0.5, 0.9, 0.95)
 
 
 def calibration_score_shift(base_df: pd.DataFrame) -> pd.DataFrame:
-    """Quantiles of the split-conformal scores on validation and on test origins.
+    """Quantiles of the split-conformal and CQR scores on validation and on test origins.
 
-    The score is ``|log1p(y) - log1p(point)|`` pooled over horizon steps.
-    Conformal coverage relies on calibration and test scores being
-    exchangeable; this table shows how far the two periods are from that.
+    The split-conformal score is ``|log1p(y) - log1p(point)|`` and the 95% CQR
+    score is ``max(log1p(q025) - log1p(y), log1p(y) - log1p(q975))`` pooled
+    over horizon steps (falling back to the split-conformal score with
+    ``raw_log_width_95_mean = 0.0`` for point-only models). Conformal coverage
+    relies on calibration and test scores being exchangeable; this table shows
+    how far the two periods are from that.
     """
     rows: list[dict[str, object]] = []
     for (cad_id, outcome), grp in base_df.groupby(["cadence", "outcome"], sort=True):
+        ly = _log1p_pos(grp["y_obs"].to_numpy(dtype=float))
         for model in SHIFT_MODELS:
-            score = np.abs(
-                _log1p_pos(grp["y_obs"].to_numpy(dtype=float))
-                - _log1p_pos(grp[f"{model}_point"].to_numpy(dtype=float))
-            )
+            lpt = _log1p_pos(grp[f"{model}_point"].to_numpy(dtype=float))
+            score = np.abs(ly - lpt)
+            if model in _QUANTILE_PREFIX:
+                prefix = _QUANTILE_PREFIX[model]
+                lo95 = _log1p_pos(grp[f"{prefix}_{_qname(0.025)}"].to_numpy(dtype=float))
+                hi95 = _log1p_pos(grp[f"{prefix}_{_qname(0.975)}"].to_numpy(dtype=float))
+                raw_log_w95 = hi95 - lo95
+                cqr95_score = np.maximum(lo95 - ly, ly - hi95)
+            else:
+                raw_log_w95 = np.zeros(len(grp), dtype=float)
+                cqr95_score = score
             for split in SPLITS:
-                vals = score[(grp["split"] == split).to_numpy()]
+                mask = (grp["split"] == split).to_numpy()
+                vals = score[mask]
                 row: dict[str, object] = {
                     "cadence": cad_id,
                     "outcome": outcome,
@@ -1045,6 +1082,8 @@ def calibration_score_shift(base_df: pd.DataFrame) -> pd.DataFrame:
                 }
                 for lv in SHIFT_LEVELS:
                     row[f"abs_log_residual_{_qname(lv)}"] = float(np.quantile(vals, lv))
+                row["raw_log_width_95_mean"] = float(np.mean(raw_log_w95[mask]))
+                row["cqr95_score_q950"] = float(np.quantile(cqr95_score[mask], 0.95))
                 rows.append(row)
     return pd.DataFrame(rows)
 
@@ -1107,6 +1146,7 @@ def run_single_origin_mc(n_paths: int = M_REPLICATES) -> pd.DataFrame:
             "obs_active_I": test["I"].to_numpy(dtype=float),
             "central_inc_cases": sim["point_cases"],
             "central_inc_deaths": sim["point_deaths"],
+            "central_active_I": sim["point_active"],
         }
     )
     for name, key in (("inc_cases", "paths_cases"), ("inc_deaths", "paths_deaths"), ("active_I", "paths_active")):
@@ -1399,13 +1439,22 @@ def render_probabilistic_latex(
     inside = (cqr["coverage_95_ci_lo"] <= nominal_pct) & (cqr["coverage_95_ci_hi"] >= nominal_pct)
     macro("ProbMcCqrCiCoverNominal", str(int(inside.sum())))
 
-    # Calibration-score shift between validation and test origins (DynaSIR point forecast)
+    # Calibration-score shift between validation and test origins (DynaSIR point forecast and CQR)
     q_col = f"abs_log_residual_{_qname(0.95)}"
     for cad_id, prefix in CADENCE_TAGS:
         for outcome, otag in OUTCOME_TAGS.items():
             for split, stag in (("validation", "Val"), ("test", "Test")):
-                val = float(shift_idx.loc[(cad_id, outcome, "dynasir", split), q_col])
+                srow = shift_idx.loc[(cad_id, outcome, "dynasir", split)]
+                val = float(srow[q_col])
                 macro(f"Prob{prefix}{otag}Score{stag}", f"{val:.2f}")
+                macro(
+                    f"Prob{prefix}{otag}CqrScore{stag}",
+                    _fmt_signed(float(srow["cqr95_score_q950"]), 2),
+                )
+                macro(
+                    f"Prob{prefix}{otag}RawLogWidth{stag}",
+                    f"{float(srow['raw_log_width_95_mean']):.2f}",
+                )
 
     # Paired-test macros
     comp_tags = {m: METHOD_TAGS[m] for m in PAIRED_COMPARATORS}
@@ -1550,12 +1599,13 @@ def render_probabilistic_latex(
             )
             for comp in PAIRED_COMPARATORS:
                 row = pair_idx.loc[(cad_id, outcome, comp)]
+                kern = "" if str(row["dm_kernel"]) == "rectangular" else r"{}$^{\dagger}$"
                 cells = [
                     METHOD_TEX_LABELS[comp],
                     _fmt_signed(float(row["mean_diff"]), 3),
                     _fmt_ci(float(row["ci95_lo"]), float(row["ci95_hi"]), 3),
                     f"{float(row['win_rate_pct']):.1f}",
-                    _fmt_signed(float(row["dm_stat"]), 2),
+                    f"{_fmt_signed(float(row['dm_stat']), 2)}{kern}",
                     _fmt_p(float(row["dm_p"])),
                     _fmt_p(float(row["dm_p_holm"])),
                 ]

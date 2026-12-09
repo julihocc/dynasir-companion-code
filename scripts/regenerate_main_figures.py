@@ -274,6 +274,7 @@ def load_forecast_panel_data(
     for bench_col, mc_col in (
         ("dynasir_central_inc_cases", "central_inc_cases"),
         ("dynasir_central_inc_deaths", "central_inc_deaths"),
+        ("dynasir_central_active_I", "central_active_I"),
     ):
         ref = df[bench_col].to_numpy(dtype=float)
         gap = float(np.max(np.abs(mc[mc_col].to_numpy(dtype=float) - ref) / np.maximum(np.abs(ref), 1.0)))
@@ -303,6 +304,12 @@ def fig_forecast(
         import benchmark_static_vs_dynamic
 
         benchmark_static_vs_dynamic.main()
+    if not mc_bands_path.is_file():
+        from probabilistic_rolling_benchmark import _atomic_write, run_single_origin_mc
+
+        mc_bands_path.parent.mkdir(parents=True, exist_ok=True)
+        single_df = run_single_origin_mc()
+        _atomic_write(mc_bands_path, lambda t: single_df.to_csv(t, index=False))
 
     df = load_forecast_panel_data(date_matched_path, mc_bands_path)
     dates = pd.to_datetime(df["date"])

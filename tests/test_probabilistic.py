@@ -130,6 +130,7 @@ def test_conformal_quantile_finite_sample_rule() -> None:
     scores = np.arange(1.0, 20.0)  # n = 19
     assert conformal_quantile(scores, 0.05) == 19.0
     assert conformal_quantile(scores[:18], 0.05) == math.inf
+    assert conformal_quantile(scores[:18], 1.0 / 19.0 - 1e-11) == math.inf
     assert conformal_quantile(np.arange(1.0, 40.0), 0.05) == 38.0
     assert conformal_quantile(np.array([3.0, 1.0, 2.0]), 0.5) == 2.0
     assert conformal_quantile(np.arange(1.0, 10.0), 0.2) == 8.0
@@ -195,7 +196,9 @@ def test_probabilistic_artifacts_exist_and_are_complete() -> None:
         assert path.is_file(), f"Missing {path}"
     base = _read_csv(BASE_CSV_PATH)
     intervals = _read_csv(INTERVAL_CSV_PATH)
-    for df in (base, intervals):
+    shift = _read_csv(SHIFT_CSV_PATH)
+    single = _read_csv(SINGLE_CSV_PATH)
+    for df in (base, intervals, shift, single):
         assert not df.isna().any().any()
         assert np.isfinite(df.select_dtypes(include="number").to_numpy(dtype=float)).all()
 
@@ -214,11 +217,107 @@ def test_probabilistic_artifacts_exist_and_are_complete() -> None:
             assert (np.diff(q, axis=1) >= -1e-9).all(), prefix
         iv = intervals[intervals["cadence"] == cad_id]
         assert len(iv) == len(test_origins) * spec.horizon * 2 * len(METHOD_KEYS)
-    # Nested central intervals: the 50% interval lies inside the 80% inside the 95%.
+    # Nested central intervals anchored around the predictive median.
     assert (intervals["lower_95"] <= intervals["lower_80"] + 1e-9).all()
     assert (intervals["lower_80"] <= intervals["lower_50"] + 1e-9).all()
+    assert (intervals["lower_50"] <= intervals["median"] + 1e-9).all()
+    assert (intervals["median"] <= intervals["upper_50"] + 1e-9).all()
     assert (intervals["upper_50"] <= intervals["upper_80"] + 1e-9).all()
     assert (intervals["upper_80"] <= intervals["upper_95"] + 1e-9).all()
+
+
+def test_inside_out_nesting_keeps_median_inside_skewed_cqr_intervals() -> None:
+    """Negative CQR scores narrowing an asymmetric [q250, q750] still contain the median."""
+    n_val = 39
+    t_stops = pd.date_range("2022-01-02", periods=n_val + 1, freq="7D")
+    rows: list[dict[str, object]] = []
+    for idx, t0 in enumerate(t_stops):
+        rows.append(
+            {
+                "cadence": "weekly_2020_2026",
+                "target_type": "raw",
+                "split": "validation" if idx < n_val else "test",
+                "origin_idx": idx if idx < n_val else 0,
+                "t_stop": t0.strftime("%Y-%m-%d"),
+                "horizon_step": 1,
+                "target_date": (t0 + pd.Timedelta(days=7)).strftime("%Y-%m-%d"),
+                "outcome": "cases",
+                "y_obs": 250.0,
+                "dynasir_point": 102.0,
+                "dynasir_mc_q025": 90.0,
+                "dynasir_mc_q100": 95.0,
+                "dynasir_mc_q250": 100.0,
+                "dynasir_mc_q500": 102.0,
+                "dynasir_mc_q750": 400.0,
+                "dynasir_mc_q900": 450.0,
+                "dynasir_mc_q975": 500.0,
+                "arima_point": 200.0,
+                "arima_q025": 100.0,
+                "arima_q100": 120.0,
+                "arima_q250": 150.0,
+                "arima_q500": 200.0,
+                "arima_q750": 260.0,
+                "arima_q900": 320.0,
+                "arima_q975": 400.0,
+                "persist_last_point": 200.0,
+                "persist_mean_point": 200.0,
+            }
+        )
+    iv = build_intervals(pd.DataFrame(rows))
+    cqr_row = iv[iv["method"] == "dynasir_mc_cqr"].iloc[0]
+    assert (
+        cqr_row["lower_95"]
+        <= cqr_row["lower_80"]
+        <= cqr_row["lower_50"]
+        <= cqr_row["median"]
+        <= cqr_row["upper_50"]
+        <= cqr_row["upper_80"]
+        <= cqr_row["upper_95"]
+    )
+
+
+def test_simulate_latent_paths_handles_rank_deficient_covariance() -> None:
+    """Rank-deficient PSD covariance falls back to eigh; negative eigenvalues raise."""
+    proc = prb.LatentProcess(
+        cols=("col_a", "col_b"),
+        varying_cols=("col_a", "col_b"),
+        const_values={},
+        intercept=np.zeros(2),
+        coefs=np.zeros((1, 2, 2)),
+        sigma_u=np.array([[0.04, 0.04], [0.04, 0.04]]),
+        history=np.zeros((1, 2)),
+        var_path="full_var",
+    )
+    paths = simulate_latent_paths(proc, 5, 25, np.random.default_rng(7))
+    assert paths.shape == (25, 5, 2)
+    assert np.isfinite(paths).all()
+    assert float(np.std(paths[:, 0, 0])) > 0.0
+    assert np.allclose(paths[:, :, 0], paths[:, :, 1])
+
+    bad_proc = prb.LatentProcess(
+        cols=("col_a", "col_b"),
+        varying_cols=("col_a", "col_b"),
+        const_values={},
+        intercept=np.zeros(2),
+        coefs=np.zeros((1, 2, 2)),
+        sigma_u=np.array([[1.0, 0.0], [0.0, -0.1]]),
+        history=np.zeros((1, 2)),
+        var_path="full_var",
+    )
+    with pytest.raises(ValueError, match="not positive semidefinite"):
+        simulate_latent_paths(bad_proc, 5, 10, np.random.default_rng(7))
+
+
+def test_render_probabilistic_latex_marks_bartlett_fallback() -> None:
+    """Bartlett-fallback DM statistics carry a dagger marker in ProbPairedTableRows."""
+    summary_df = _read_csv(SUMMARY_CSV_PATH)
+    horizon_df = _read_csv(HORIZON_CSV_PATH)
+    paired_df = _read_csv(PAIRED_CSV_PATH).copy()
+    shift_df = _read_csv(SHIFT_CSV_PATH)
+    single_df = _read_csv(SINGLE_CSV_PATH)
+    paired_df.loc[0, "dm_kernel"] = "bartlett_fallback"
+    tex = render_probabilistic_latex(summary_df, horizon_df, paired_df, shift_df, single_df)
+    assert r"{}$^{\dagger}$" in tex
 
 
 def test_native_target_follows_the_tuned_window() -> None:
@@ -454,6 +553,7 @@ def test_single_origin_bands_match_the_benchmark_central_forecast() -> None:
     for mc_col, bench_col in (
         ("central_inc_cases", "dynasir_central_inc_cases"),
         ("central_inc_deaths", "dynasir_central_inc_deaths"),
+        ("central_active_I", "dynasir_central_active_I"),
         ("obs_inc_cases", "obs_inc_cases"),
         ("obs_inc_deaths", "obs_inc_deaths"),
         ("obs_active_I", "obs_active_I"),
@@ -488,14 +588,25 @@ def test_single_origin_bands_match_the_benchmark_central_forecast() -> None:
     )
 
 
-def test_figure4_rejects_bands_from_a_different_central_path(tmp_path: Path) -> None:
-    """A band file whose central path differs from the benchmark CSV raises."""
+def test_figure4_rejects_bands_from_a_different_central_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mismatched central path raises, and a missing band CSV auto-generates."""
     single = _read_csv(SINGLE_CSV_PATH)
-    single["central_inc_cases"] = single["central_inc_cases"] * 1.01
-    bad = tmp_path / "bands.csv"
-    single.to_csv(bad, index=False)
-    with pytest.raises(RuntimeError, match="Central path mismatch"):
-        rmf.load_forecast_panel_data(DATE_MATCHED_PATH, bad)
+    for col in ("central_inc_cases", "central_active_I"):
+        mutated = single.copy()
+        mutated[col] = mutated[col] * 1.01
+        bad = tmp_path / f"bad_{col}.csv"
+        mutated.to_csv(bad, index=False)
+        with pytest.raises(RuntimeError, match="Central path mismatch"):
+            rmf.load_forecast_panel_data(DATE_MATCHED_PATH, bad)
+
+    monkeypatch.setattr(rmf, "FIGURES_DIR", tmp_path)
+    auto_mc = tmp_path / "auto_single_mc.csv"
+    assert not auto_mc.exists()
+    rmf.fig_forecast(DATE_MATCHED_PATH, auto_mc)
+    assert auto_mc.is_file()
+    assert (tmp_path / "forecasting_analysis_visualization.png").is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -526,6 +637,8 @@ def test_manuscript_wiring_and_single_percentile_definition() -> None:
         r"\ProbSingleTableRows",
         "probabilistic_rolling_benchmark.py",
         "probabilistic_evaluation.png",
+        "ARIMA point + conformal",
+        "Persistence (last) + conformal",
     ):
         assert needle in si_tex, needle
 
@@ -549,6 +662,7 @@ def test_manuscript_wiring_and_single_percentile_definition() -> None:
         "27-scenario envelope enclosed",
         "2.5--97.5\\% ranges across strictly the 27 SIRD scenario trajectories",
         "pending formal uncertainty calibration",
+        "probabilistic interval calibration across multi-origin and unsmoothed regimes remains open",
     ):
         assert stale not in article_tex, stale
 
@@ -609,6 +723,15 @@ def test_reported_interval_claims_hold_in_the_committed_results() -> None:
             val = shift.loc[(cad, outcome, "dynasir", "validation"), "abs_log_residual_q950"]
             test = shift.loc[(cad, outcome, "dynasir", "test"), "abs_log_residual_q950"]
             assert test > val
+    # Weekly deaths: raw VAR-MC log-width contracts on test origins and CQR score quantile rises.
+    assert (
+        shift.loc[(weekly, "deaths", "dynasir", "test"), "raw_log_width_95_mean"]
+        < shift.loc[(weekly, "deaths", "dynasir", "validation"), "raw_log_width_95_mean"]
+    )
+    assert (
+        shift.loc[(weekly, "deaths", "dynasir", "test"), "cqr95_score_q950"]
+        > shift.loc[(weekly, "deaths", "dynasir", "validation"), "cqr95_score_q950"]
+    )
 
     # Paired tests: the two significant ones are against last-observed persistence, daily.
     sig = paired[paired["dm_p_holm"] < 0.05]

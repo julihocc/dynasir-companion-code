@@ -157,6 +157,31 @@ Single-shot and staged runs share one checkpointed code path. Checkpoints live i
 - `paper/companion_figures/rolling_origin/rolling_origin_evaluation.png`
 - `paper/generated/rolling_origin_metrics.tex`
 
+### 5. `probabilistic_rolling_benchmark.py`
+
+**Purpose**: Predictive intervals on incident outcomes and their evaluation across the rolling origins (Issue `#12`; `R2.4`, `R3.8`, Editor concern 6).
+
+**What it does**:
+- VAR Monte Carlo (VAR-MC): at every validation and test origin of both cadences the Stage 2 VAR of the validation-tuned stick-breaking model is simulated `M = 1000` times with Gaussian innovations drawn step by step from the estimated residual covariance; every latent path is mapped to admissible rates and integrated through the guarded SIRD recursion. The zero-innovation path must reproduce the point forecast of `rolling_origin_benchmark.py` (relative tolerance `1e-8`, checked at run time). VAR coefficient uncertainty, observation noise, and Stage 1 reconstruction error are not sampled
+- Rolling conformal calibration on the `log(1 + y)` scale: for a test origin `t_k` and horizon `h` the calibration set is every validation or earlier test origin whose `h`-step target date is at or before `t_k`. Two variants: conformalized quantile regression (CQR) on model quantiles, and split-conformal intervals around a point forecast (also used for the incidence-persistence baselines). Levels are calibrated separately and then nested
+- Each cadence is scored on the series that the tuned model reconstructs: 7-day smoothed daily incidence and raw weekly counts. The ARIMA(p,1,q) comparator is fitted to the same series and contributes its native Gaussian intervals on the log scale
+- Scores at the 50%, 80%, and 95% levels: empirical coverage (with moving-block bootstrap intervals), interval width, the interval (Winkler) score, and the weighted interval score on the natural and on the `log(1 + y)` scale; paired HLN Diebold-Mariano tests of origin-level log-scale WIS, Holm-adjusted within a separate family of 16 tests fixed in code (not pre-registered)
+- Simulates stock `dynasir` at the single-origin benchmark (training endpoint `2025-02-07`) and writes the 2.5th, 25th, 50th, 75th, and 97.5th percentiles that `regenerate_main_figures.py` draws in Figure 4, so that the figure, the tables, and the text share one percentile definition
+
+**Usage**:
+```bash
+python probabilistic_rolling_benchmark.py                  # base forecasts at 192 origins, then all outputs
+python probabilistic_rolling_benchmark.py --stage render   # rebuild tables, macros, and figure from the committed base CSVs
+```
+
+A full run takes about five minutes on four cores. Random streams are seeded per cadence, split, and origin, so results do not depend on `--workers`. Run it before `regenerate_main_figures.py`, which reads `single_origin_mc_bands.csv`.
+
+**Output** (`paper/companion_figures/probabilistic/`):
+- `probabilistic_base_forecasts.csv`: point forecasts and model quantiles at every validation and test origin (the only file that requires model fitting)
+- `probabilistic_intervals.csv`, `probabilistic_per_origin.csv`, `probabilistic_summary.csv`, `probabilistic_by_horizon.csv`, `probabilistic_paired_tests.csv`, `probabilistic_score_shift.csv`: derived deterministically from the base forecasts
+- `single_origin_mc_bands.csv`: Monte Carlo percentile bands for Table 1 and Figure 4
+- `probabilistic_evaluation.png` (Supplementary Fig. S10) and `paper/generated/probabilistic_metrics.tex`
+
 ## Requirements
 
 ```

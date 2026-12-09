@@ -5,7 +5,8 @@ configuration and date-matched predictions as benchmark_static_vs_dynamic.py:
 - sird_compartments_visualization.png  (Fig 1: S, I, R, D over full history)
 - time_dependent_rates_visualization.png (Fig 2: alpha/beta/gamma over history)
 - parameter_drift_visualization.png (Fig 3: estimated alpha(t) vs training mean)
-- forecasting_analysis_visualization.png (Fig 4: 12-step forecast vs actual)
+- forecasting_analysis_visualization.png (Fig 4: 12-step forecast vs actual with
+  the VAR Monte Carlo percentile bands of probabilistic_rolling_benchmark.py)
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 
 warnings.filterwarnings("ignore")
@@ -41,6 +43,12 @@ FIGURES_DIR = REPO_ROOT / "paper" / "figures"
 DATE_MATCHED_PATH = (
     REPO_ROOT / "paper" / "companion_figures" / "benchmark" / "benchmark_date_matched_predictions.csv"
 )
+MC_BANDS_PATH = (
+    REPO_ROOT / "paper" / "companion_figures" / "probabilistic" / "single_origin_mc_bands.csv"
+)
+# Largest relative gap tolerated between the central path of the benchmark CSV
+# and the zero-noise path stored with the Monte Carlo bands.
+MC_CENTRAL_REL_TOL = 1e-8
 
 
 def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -248,29 +256,63 @@ def fig_parameter_drift(full: pd.DataFrame, n_fit: int) -> None:
     print(f"  saved {out.name}")
 
 
-def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
-    """Fig 4: 12-step held-out forecast vs actual sourced directly from benchmark CSV.
+def load_forecast_panel_data(
+    date_matched_path: Path = DATE_MATCHED_PATH, mc_bands_path: Path = MC_BANDS_PATH
+) -> pd.DataFrame:
+    """Join the date-matched benchmark rows with the VAR Monte Carlo bands (#12).
 
-    Plots all 12 scored horizon dates (2025-02-08 through 2025-02-19) directly from
-    benchmark_date_matched_predictions.csv, showing the deterministic central path
-    (point|point|point), the 27-scenario arithmetic ensemble mean, and the 27-scenario
-    IQR (25-75%) and 2.5-97.5% quantile intervals.
+    Output: one row per scored horizon date with the observed series, the
+    deterministic central forecast, and the 2.5th, 25th, 50th, 75th, and
+    97.5th percentiles of the M simulated paths. The central path stored with
+    the bands must agree with the benchmark CSV, so that the figure cannot mix
+    two different Stage 2 fits.
     """
-    print("Figure 4: forecasting analysis (12-step held-out from canonical CSV)...")
+    df = pd.read_csv(date_matched_path)
+    mc = pd.read_csv(mc_bands_path)
+    if list(df["date"]) != list(mc["date"]):
+        raise RuntimeError("Monte Carlo bands and date-matched predictions cover different dates.")
+    for bench_col, mc_col in (
+        ("dynasir_central_inc_cases", "central_inc_cases"),
+        ("dynasir_central_inc_deaths", "central_inc_deaths"),
+    ):
+        ref = df[bench_col].to_numpy(dtype=float)
+        gap = float(np.max(np.abs(mc[mc_col].to_numpy(dtype=float) - ref) / np.maximum(np.abs(ref), 1.0)))
+        if gap > MC_CENTRAL_REL_TOL:
+            raise RuntimeError(
+                f"Central path mismatch between {bench_col} and {mc_col}: relative gap {gap:.3e}"
+            )
+    mc_cols = [c for c in mc.columns if c.startswith("mc_")] + ["n_paths"]
+    return pd.concat([df, mc[mc_cols]], axis=1)
+
+
+def fig_forecast(
+    date_matched_path: Path = DATE_MATCHED_PATH, mc_bands_path: Path = MC_BANDS_PATH
+) -> None:
+    """Fig 4: 12-step held-out forecast vs actual with VAR Monte Carlo bands.
+
+    Plots all 12 scored horizon dates (2025-02-08 through 2025-02-19): the
+    deterministic central path (point|point|point) from
+    benchmark_date_matched_predictions.csv, and the median, the central 50%
+    band (25th to 75th percentile), and the central 95% band (2.5th to 97.5th
+    percentile) of the M simulated VAR innovation paths from
+    single_origin_mc_bands.csv. These are the same percentile definitions as
+    in the rolling-origin interval evaluation.
+    """
+    print("Figure 4: forecasting analysis (12-step held-out, VAR Monte Carlo bands)...")
     if not date_matched_path.is_file():
         import benchmark_static_vs_dynamic
 
         benchmark_static_vs_dynamic.main()
 
-    df = pd.read_csv(date_matched_path)
+    df = load_forecast_panel_data(date_matched_path, mc_bands_path)
     dates = pd.to_datetime(df["date"])
+    n_paths = int(df["n_paths"].iloc[0])
 
     panels = [
         (
             "inc_cases",
             "obs_inc_cases",
             "dynasir_central_inc_cases",
-            "dynasir_ens_mean_inc_cases",
             "#E53E3E",
             "#9B2C2C",
             "New Confirmed Cases - 12-Step Forecast",
@@ -281,7 +323,6 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
             "inc_deaths",
             "obs_inc_deaths",
             "dynasir_central_inc_deaths",
-            "dynasir_ens_mean_inc_deaths",
             "#2D3748",
             "#4A5568",
             "New Deaths - 12-Step Forecast",
@@ -289,10 +330,9 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
             "Observed (7-day smoothed)",
         ),
         (
-            "cum_active_I",
+            "active_I",
             "obs_active_I",
             "dynasir_central_active_I",
-            "dynasir_ens_mean_active_I",
             "#D69E2E",
             "#975A16",
             r"Reconstructed Active Infected $\hat{I}(t)$ ($L=14$d proxy)",
@@ -309,26 +349,26 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
         y=0.98,
     )
 
-    for idx, (prefix, obs_col, central_col, mean_col, color, mean_color, title, ylabel, obs_label) in enumerate(
+    for idx, (prefix, obs_col, central_col, color, median_color, title, ylabel, obs_label) in enumerate(
         panels
     ):
         ax = axes[idx]
         ax.fill_between(
             dates,
-            df[f"{prefix}_q025"],
-            df[f"{prefix}_q975"],
+            df[f"mc_{prefix}_q025"],
+            df[f"mc_{prefix}_q975"],
             color=color,
             alpha=0.15,
-            label="2.5-97.5% Scenario Band",
+            label=f"2.5th-97.5th percentile (VAR Monte Carlo, M = {n_paths})",
             zorder=1,
         )
         ax.fill_between(
             dates,
-            df[f"{prefix}_q25"],
-            df[f"{prefix}_q75"],
+            df[f"mc_{prefix}_q250"],
+            df[f"mc_{prefix}_q750"],
             color=color,
             alpha=0.30,
-            label="IQR (25-75%)",
+            label="25th-75th percentile (VAR Monte Carlo)",
             zorder=2,
         )
         ax.plot(
@@ -342,11 +382,11 @@ def fig_forecast(date_matched_path: Path = DATE_MATCHED_PATH) -> None:
         )
         ax.plot(
             dates,
-            df[mean_col],
-            color=mean_color,
+            df[f"mc_{prefix}_q500"],
+            color=median_color,
             linewidth=2.0,
             linestyle=":",
-            label="27-Scenario Ensemble Mean",
+            label="Monte Carlo median",
             zorder=4,
         )
         ax.plot(
@@ -391,7 +431,7 @@ def main() -> None:
     fig_compartments(full, n_fit)
     fig_rates(full, n_fit)
     fig_parameter_drift(full, n_fit)
-    fig_forecast(DATE_MATCHED_PATH)
+    fig_forecast(DATE_MATCHED_PATH, MC_BANDS_PATH)
     print("Done.")
 
 

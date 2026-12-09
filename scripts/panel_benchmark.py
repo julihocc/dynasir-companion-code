@@ -1,0 +1,1572 @@
+#!/usr/bin/env python
+"""Cross-dataset validation panel: six countries, the global contrast, a second pathogen (#13).
+
+Reviewer comment R2.7 and Editor concern 5 note that the evidence rests on one
+globally aggregated COVID-19 series. This script runs the leak-free
+rolling-origin protocol of Issues `#10` to `#12` on a panel of datasets, with
+one configuration for all of them, and reports point accuracy, the
+constant-rate ablation, and calibrated predictive intervals per dataset.
+
+Datasets.
+- Six countries of the pinned OWID panel (``owid_panel_raw_daily.csv``):
+  Brazil, India, Japan, Mexico, the United Kingdom, and the United States.
+  South Africa is in the pinned panel but fails the reporting-completeness
+  rule below and is listed in the dataset inventory as excluded.
+- The global aggregate (``OWID_WRL``) on the same window, as a contrast.
+- A second pathogen (see ``SECOND_PATHOGEN``), if registered.
+
+Protocol for the COVID-19 datasets. Complete Monday-to-Sunday weeks
+(``W-SUN``) of cumulative cases and deaths through 2023-04-30, the last
+month-end before the WHO declared the end of the public health emergency.
+Countries switch from daily to weekly reporting at different dates inside
+this window, and weekly totals do not depend on that switch. The chronological
+split is 60/20/20 with the same calendar boundaries as the verified daily
+cadence of the global series (training through 2022-01-02, validation through
+2022-08-28). Forecasts are ``H = 4`` weeks ahead from every weekly origin.
+Targets are the raw weekly counts; every comparator is fitted to the raw
+weekly series (``w_ref = 1``). The (window, lag bound) of each DynaSIR variant
+is selected per dataset on its validation origins only.
+
+Reporting-completeness rule (fixed from the reported counts alone, before any
+forecast was run on the panel): a country is evaluated if at most 10% of the
+weeks after the training boundary have zero reported new cases and at most 10%
+have zero reported new deaths.
+
+Per origin the script computes (i) every point model of
+``rolling_origin_benchmark.forecast_all_models`` on the held-out origins and
+(ii) the probabilistic base forecasts of Issue `#12` (VAR Monte Carlo quantiles
+of the tuned stick-breaking model, ARIMA quantiles, persistence points) on the
+validation and held-out origins. Rolling conformal calibration, scoring, and
+the paired tests are derived from these two tables.
+
+Symbols: ``K`` is the number of rolling origins, ``H`` the forecast horizon,
+``M`` the number of Monte Carlo replicates.
+
+Outputs (``paper/companion_figures/panel/``):
+- panel_validation_grid.csv, panel_point_per_origin.csv,
+  panel_base_forecasts.csv (the three files that need model fits)
+- panel_datasets.csv, panel_point_summary.csv, panel_point_paired_tests.csv,
+  panel_interval_per_origin.csv, panel_interval_summary.csv,
+  panel_interval_paired_tests.csv, panel_score_shift.csv
+- panel_evaluation.png (300 DPI)
+- paper/generated/panel_metrics.tex
+"""
+
+from __future__ import annotations
+
+import os
+
+# Single-threaded linear algebra: the origins are distributed over worker
+# processes, and nested BLAS threads oversubscribe the cores. This must run
+# before numpy is imported.
+for _env_var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_env_var, "1")
+
+import argparse  # noqa: E402
+import math  # noqa: E402
+import sys  # noqa: E402
+from concurrent.futures import ProcessPoolExecutor  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import probabilistic_rolling_benchmark as prb  # noqa: E402
+import rolling_origin_benchmark as rob  # noqa: E402
+from benchmark_static_vs_dynamic import _backward_increments, _compute_metrics  # noqa: E402
+from frozen_owid_loader import load_frozen_owid  # noqa: E402
+from rolling_origin_benchmark import CadenceSpec  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+OUT_DIR = REPO_ROOT / "paper" / "companion_figures" / "panel"
+VAL_CSV_PATH = OUT_DIR / "panel_validation_grid.csv"
+POINT_ORIGIN_CSV_PATH = OUT_DIR / "panel_point_per_origin.csv"
+BASE_CSV_PATH = OUT_DIR / "panel_base_forecasts.csv"
+DATASET_CSV_PATH = OUT_DIR / "panel_datasets.csv"
+POINT_SUMMARY_CSV_PATH = OUT_DIR / "panel_point_summary.csv"
+POINT_PAIRED_CSV_PATH = OUT_DIR / "panel_point_paired_tests.csv"
+INTERVAL_ORIGIN_CSV_PATH = OUT_DIR / "panel_interval_per_origin.csv"
+INTERVAL_SUMMARY_CSV_PATH = OUT_DIR / "panel_interval_summary.csv"
+INTERVAL_PAIRED_CSV_PATH = OUT_DIR / "panel_interval_paired_tests.csv"
+SHIFT_CSV_PATH = OUT_DIR / "panel_score_shift.csv"
+FIG_PATH = OUT_DIR / "panel_evaluation.png"
+LATEX_PATH = REPO_ROOT / "paper" / "generated" / "panel_metrics.tex"
+
+M_REPLICATES = prb.M_REPLICATES
+PANEL_BASE_SEED = 20261210
+TUNED_VARIANT = prb.TUNED_VARIANT
+SPLITS: tuple[str, ...] = prb.SPLITS
+OUTCOMES: tuple[str, ...] = prb.OUTCOMES
+
+# COVID-19 weekly protocol shared by the countries and the global contrast.
+COVID_WINDOW_END = "2023-04-30"
+COVID_TRAIN_END = "2022-01-02"
+COVID_VAL_END = "2022-08-28"
+MAX_ZERO_WEEK_SHARE = 0.10
+
+
+# ---------------------------------------------------------------------------
+# Dataset registry
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class PanelDataset:
+    """One evaluated series: identity, role in the panel, and protocol."""
+
+    dataset_id: str
+    group: str  # "country", "contrast", or "pathogen"
+    label: str
+    tag: str  # letters only; used in LaTeX macro names
+    iso_code: str
+    source: str  # key of ``_LOADERS``
+    pathogen: str
+    spec: CadenceSpec
+
+
+def _covid_weekly_spec(dataset_id: str, iso_code: str, label: str) -> CadenceSpec:
+    return CadenceSpec(
+        cadence_id=dataset_id,
+        iso_code=iso_code,
+        loader_cadence="weekly_2020_2026",
+        end_date=COVID_WINDOW_END,
+        freq="W-SUN",
+        w_ref=1,
+        recovery_lag=2,
+        horizon=4,
+        stride_steps=1,
+        overlap_lag_q=3,
+        train_end=COVID_TRAIN_END,
+        val_end=COVID_VAL_END,
+        w_grid=(1, 2, 3),
+        max_lag_grid=(1, 2, 3, 4, 6),
+        label=label,
+        horizon_unit="w",
+        recent_mean_steps=4,
+        season_steps=0,
+    )
+
+
+# (ISO code, label, macro tag), alphabetical by label.
+COUNTRY_CANDIDATES: tuple[tuple[str, str, str], ...] = (
+    ("BRA", "Brazil", "Bra"),
+    ("IND", "India", "Ind"),
+    ("JPN", "Japan", "Jpn"),
+    ("MEX", "Mexico", "Mex"),
+    ("ZAF", "South Africa", "Zaf"),
+    ("GBR", "United Kingdom", "Gbr"),
+    ("USA", "United States", "Usa"),
+)
+# Countries that pass ``reporting_completeness`` (asserted in ``build_dataset_inventory``).
+COUNTRY_CODES: tuple[str, ...] = ("BRA", "IND", "JPN", "MEX", "GBR", "USA")
+
+
+def _build_registry() -> dict[str, PanelDataset]:
+    reg: dict[str, PanelDataset] = {}
+    for code, label, tag in COUNTRY_CANDIDATES:
+        if code not in COUNTRY_CODES:
+            continue
+        ds_id = f"covid_{code.lower()}"
+        reg[ds_id] = PanelDataset(
+            dataset_id=ds_id,
+            group="country",
+            label=label,
+            tag=tag,
+            iso_code=code,
+            source="owid_covid_weekly",
+            pathogen="COVID-19",
+            spec=_covid_weekly_spec(ds_id, code, label),
+        )
+    reg["covid_world"] = PanelDataset(
+        dataset_id="covid_world",
+        group="contrast",
+        label="World (aggregate)",
+        tag="Wrl",
+        iso_code="OWID_WRL",
+        source="owid_covid_weekly",
+        pathogen="COVID-19",
+        spec=_covid_weekly_spec("covid_world", "OWID_WRL", "World (aggregate)"),
+    )
+    return reg
+
+
+PANEL_DATASETS: dict[str, PanelDataset] = _build_registry()
+
+
+def datasets_in_group(group: str) -> list[PanelDataset]:
+    return [ds for ds in PANEL_DATASETS.values() if ds.group == group]
+
+
+def _load_owid_covid_weekly(ds: PanelDataset) -> pd.DataFrame:
+    return load_frozen_owid(
+        iso_code=ds.iso_code,
+        cadence=ds.spec.loader_cadence,
+        end_date=ds.spec.end_date,
+        verify=True,
+    )
+
+
+_LOADERS = {"owid_covid_weekly": _load_owid_covid_weekly}
+
+
+def load_panel_series(ds: PanelDataset) -> pd.DataFrame:
+    """Cumulative ``[C, D, N]`` frame of a dataset on its native index."""
+    return _LOADERS[ds.source](ds)
+
+
+def reporting_completeness(raw_df: pd.DataFrame, train_end: str) -> dict[str, float]:
+    """Share of post-training periods with zero (or negative) reported increments.
+
+    Input: a cumulative ``[C, D]`` frame and the training boundary. Output:
+    the number of periods after the boundary and the shares of them with a
+    non-positive increment of cases and of deaths.
+    """
+    inc = raw_df[["C", "D"]].astype(float).diff()
+    post = inc.loc[inc.index > pd.Timestamp(train_end)]
+    n_post = int(len(post))
+    return {
+        "n_post_train": n_post,
+        "zero_case_share": float((post["C"] <= 0.0).mean()) if n_post else math.nan,
+        "zero_death_share": float((post["D"] <= 0.0).mean()) if n_post else math.nan,
+    }
+
+
+def is_reporting_complete(stats: dict[str, float]) -> bool:
+    return bool(
+        stats["zero_case_share"] <= MAX_ZERO_WEEK_SHARE
+        and stats["zero_death_share"] <= MAX_ZERO_WEEK_SHARE
+    )
+
+
+# ---------------------------------------------------------------------------
+# Per-origin work
+# ---------------------------------------------------------------------------
+
+
+def panel_origins(ds: PanelDataset, raw_df: pd.DataFrame) -> tuple[list[pd.Timestamp], list[pd.Timestamp]]:
+    """Validation and held-out origins of a dataset (same builder as the harness)."""
+    return rob.build_origins(raw_df.index, ds.spec)
+
+
+def observed_increments(raw_df: pd.DataFrame, t0: pd.Timestamp, horizon: int) -> dict[str, np.ndarray]:
+    """Raw incident cases and deaths at steps 1..H after ``t0``."""
+    loc0 = int(raw_df.index.get_loc(t0))
+    sl = slice(loc0 + 1, loc0 + 1 + horizon)
+    return {
+        "cases": _backward_increments(
+            raw_df["C"].iloc[sl].to_numpy(dtype=float), float(raw_df["C"].iloc[loc0])
+        ),
+        "deaths": _backward_increments(
+            raw_df["D"].iloc[sl].to_numpy(dtype=float), float(raw_df["D"].iloc[loc0])
+        ),
+    }
+
+
+def _panel_seed(dataset_id: str, split: str, origin_idx: int) -> list[int]:
+    return [
+        PANEL_BASE_SEED,
+        list(PANEL_DATASETS).index(dataset_id),
+        SPLITS.index(split),
+        int(origin_idx),
+    ]
+
+
+_POINT_PARITY_RTOL = 1e-9
+
+
+def _assert_same_forecast(name: str, a: np.ndarray, b: np.ndarray, where: str) -> None:
+    if not np.allclose(a, b, rtol=_POINT_PARITY_RTOL, atol=1e-9):
+        raise RuntimeError(f"{name} differs between the point and the interval path at {where}")
+
+
+def run_panel_origin(
+    task: tuple[object, ...],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Worker: point-model scores (held-out origins) and base forecasts of one origin.
+
+    Input: (dataset id, split, origin index, origin date, full raw frame,
+    validation-selected parameters, number of Monte Carlo paths). The raw
+    frame may extend beyond the origin; it is only read through
+    ``truncate_raw`` inside the harness entry points. Output: per-model metric
+    rows (empty on validation origins) and long-format base-forecast rows.
+    """
+    rob.silence_third_party_noise()
+    ds_id, split, origin_idx, t0_str, raw_df, best_params, n_paths = task
+    ds = PANEL_DATASETS[str(ds_id)]
+    spec = ds.spec
+    t0 = pd.Timestamp(t0_str)
+    obs = observed_increments(raw_df, t0, spec.horizon)
+    loc0 = int(raw_df.index.get_loc(t0))
+    target_dates = [
+        d.strftime("%Y-%m-%d") for d in raw_df.index[loc0 + 1 : loc0 + 1 + spec.horizon]
+    ]
+
+    rng = np.random.default_rng(_panel_seed(str(ds_id), str(split), int(origin_idx)))
+    fc = prb.forecast_origin_probabilistic(
+        raw_df,
+        t0,
+        spec,
+        best_params[TUNED_VARIANT],
+        int(n_paths),
+        rng,
+        comparator_window=spec.w_ref,
+    )
+
+    point_rows: list[dict[str, object]] = []
+    if split == "test":
+        preds = rob.forecast_all_models(raw_df, t0, spec, best_params, include_baselines=True)
+        where = f"{ds_id} {t0_str}"
+        for outcome, pos in (("cases", 2), ("deaths", 3)):
+            _assert_same_forecast(
+                "DynaSIR point", preds["dynasir_stick_tuned"][pos], fc[outcome]["dynasir_point"], where
+            )
+            _assert_same_forecast("ARIMA point", preds["arima"][pos], fc[outcome]["arima_point"], where)
+            for pkey in ("persist_last", "persist_mean"):
+                _assert_same_forecast(pkey, preds[pkey][pos], fc[outcome][f"{pkey}_point"], where)
+        for model_key in rob.model_keys_for(spec):
+            _, _, pred_c, pred_d, info = preds[model_key]
+            mc = _compute_metrics(obs["cases"], pred_c)
+            md = _compute_metrics(obs["deaths"], pred_d)
+            point_rows.append(
+                {
+                    "dataset": ds_id,
+                    "origin_idx": int(origin_idx),
+                    "t_stop": t0_str,
+                    "target_end": target_dates[-1],
+                    "horizon_steps": int(spec.horizon),
+                    "model_key": model_key,
+                    "model_label": rob.MODEL_LABEL_MAP[model_key],
+                    "selected_var_lag": info.get("selected_lag"),
+                    "var_lag_bound": info.get("lag_bound"),
+                    "var_path": info.get("var_path", ""),
+                    "arima_order_cases": info.get("arima_order_cases", ""),
+                    "arima_order_deaths": info.get("arima_order_deaths", ""),
+                    "de_success": info.get("de_success"),
+                    "mae_cases": mc["mae"],
+                    "rmse_cases": mc["rmse"],
+                    "smape_cases": mc["smape"],
+                    "mae_deaths": md["mae"],
+                    "rmse_deaths": md["rmse"],
+                    "smape_deaths": md["smape"],
+                }
+            )
+
+    base_rows: list[dict[str, object]] = []
+    for outcome in OUTCOMES:
+        for h_idx in range(spec.horizon):
+            row: dict[str, object] = {
+                "cadence": ds_id,
+                "target_type": "raw",
+                "split": split,
+                "origin_idx": int(origin_idx),
+                "t_stop": t0_str,
+                "horizon_step": h_idx + 1,
+                "target_date": target_dates[h_idx],
+                "outcome": outcome,
+                "y_obs": float(obs[outcome][h_idx]),
+            }
+            for key, arr in fc[outcome].items():
+                row[key] = float(arr[h_idx])
+            base_rows.append(row)
+    return point_rows, base_rows
+
+
+def _validation_task(ds_id: str) -> tuple[pd.DataFrame, dict[str, tuple[int, int]]]:
+    rob.silence_third_party_noise()
+    ds = PANEL_DATASETS[ds_id]
+    raw_df = load_panel_series(ds)
+    val_origins, _ = panel_origins(ds, raw_df)
+    df_ref = rob.preprocess_data(raw_df, window=ds.spec.w_ref, frequency=ds.spec.freq).copy()
+    return rob.run_validation_grid(ds.spec, raw_df, df_ref, val_origins)
+
+
+def run_validation(workers: int) -> tuple[pd.DataFrame, dict[str, dict[str, tuple[int, int]]]]:
+    """Validation grid of every dataset; selection uses validation origins only."""
+    ids = list(PANEL_DATASETS)
+    if workers <= 1:
+        results = [_validation_task(ds_id) for ds_id in ids]
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_validation_task, ids, chunksize=1))
+    grids = []
+    best: dict[str, dict[str, tuple[int, int]]] = {}
+    for ds_id, (grid, params) in zip(ids, results):
+        grids.append(grid.rename(columns={"cadence": "dataset"}))
+        best[ds_id] = params
+        print(f"[validation] {ds_id}: {params}", flush=True)
+    return pd.concat(grids, ignore_index=True), best
+
+
+def tuned_params_from_grid(val_grid_df: pd.DataFrame) -> dict[str, dict[str, tuple[int, int]]]:
+    """Validation-selected (window, lag bound) per dataset and variant, from the grid CSV."""
+    sel = val_grid_df[val_grid_df["is_selected"].astype(bool)]
+    out: dict[str, dict[str, tuple[int, int]]] = {}
+    for ds_id in PANEL_DATASETS:
+        out[ds_id] = {}
+        for variant in ("stickbreaking_log_alpha", "stock_indep_logit"):
+            row = sel[(sel["dataset"] == ds_id) & (sel["variant"] == variant)]
+            if len(row) != 1:
+                raise RuntimeError(f"Expected one selected {variant} row for {ds_id}")
+            out[ds_id][variant] = (int(row["window"].iloc[0]), int(row["max_lag"].iloc[0]))
+    return out
+
+
+def build_tasks(
+    best: dict[str, dict[str, tuple[int, int]]], n_paths: int = M_REPLICATES
+) -> list[tuple[object, ...]]:
+    """Deterministic task list over every dataset, both splits, and every origin."""
+    tasks: list[tuple[object, ...]] = []
+    for ds_id, ds in PANEL_DATASETS.items():
+        raw_df = load_panel_series(ds)
+        val_origins, test_origins = panel_origins(ds, raw_df)
+        for split, origins in (("validation", val_origins), ("test", test_origins)):
+            for o_idx, t0 in enumerate(origins):
+                tasks.append(
+                    (ds_id, split, o_idx, t0.strftime("%Y-%m-%d"), raw_df, best[ds_id], n_paths)
+                )
+    return tasks
+
+
+def run_forecasts(
+    best: dict[str, dict[str, tuple[int, int]]], workers: int, n_paths: int = M_REPLICATES
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Point-model scores and base forecasts at every origin of every dataset."""
+    tasks = build_tasks(best, n_paths)
+    point_rows: list[dict[str, object]] = []
+    base_rows: list[dict[str, object]] = []
+    if workers <= 1:
+        for i, task in enumerate(tasks):
+            p_rows, b_rows = run_panel_origin(task)
+            point_rows.extend(p_rows)
+            base_rows.extend(b_rows)
+            print(f"[progress] {i + 1}/{len(tasks)} origins", flush=True)
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            for i, (p_rows, b_rows) in enumerate(pool.map(run_panel_origin, tasks, chunksize=1)):
+                point_rows.extend(p_rows)
+                base_rows.extend(b_rows)
+                if (i + 1) % 16 == 0 or i + 1 == len(tasks):
+                    print(f"[progress] {i + 1}/{len(tasks)} origins", flush=True)
+
+    ds_rank = {ds_id: i for i, ds_id in enumerate(PANEL_DATASETS)}
+    model_rank = {k: i for i, (k, _) in enumerate(rob.MODEL_SPECS)}
+    point_df = pd.DataFrame(point_rows)
+    point_df["_d"] = point_df["dataset"].map(ds_rank)
+    point_df["_m"] = point_df["model_key"].map(model_rank)
+    point_df = (
+        point_df.sort_values(["_d", "_m", "origin_idx"], kind="stable")
+        .drop(columns=["_d", "_m"])
+        .reset_index(drop=True)
+    )
+    base_df = pd.DataFrame(base_rows)
+    base_df["_d"] = base_df["cadence"].map(ds_rank)
+    base_df = (
+        base_df.sort_values(["_d", "outcome", "split", "origin_idx", "horizon_step"], kind="stable")
+        .drop(columns=["_d"])
+        .reset_index(drop=True)
+    )
+    return point_df, base_df
+
+
+# ---------------------------------------------------------------------------
+# Dataset inventory
+# ---------------------------------------------------------------------------
+
+
+def _candidate_datasets() -> list[PanelDataset]:
+    """Evaluated datasets plus the pinned countries that fail the completeness rule."""
+    out: list[PanelDataset] = []
+    for code, label, tag in COUNTRY_CANDIDATES:
+        ds_id = f"covid_{code.lower()}"
+        if ds_id in PANEL_DATASETS:
+            out.append(PANEL_DATASETS[ds_id])
+        else:
+            out.append(
+                PanelDataset(
+                    dataset_id=ds_id,
+                    group="excluded",
+                    label=label,
+                    tag=tag,
+                    iso_code=code,
+                    source="owid_covid_weekly",
+                    pathogen="COVID-19",
+                    spec=_covid_weekly_spec(ds_id, code, label),
+                )
+            )
+    out.extend(ds for ds in PANEL_DATASETS.values() if ds.group != "country")
+    return out
+
+
+def build_dataset_inventory(val_grid_df: pd.DataFrame) -> pd.DataFrame:
+    """One row per candidate dataset: window, split, completeness, tuned parameters.
+
+    Raises if the hard-coded list of evaluated countries differs from the set
+    of pinned countries that pass ``reporting_completeness``.
+    """
+    tuned = tuned_params_from_grid(val_grid_df)
+    rows: list[dict[str, object]] = []
+    passing: list[str] = []
+    for ds in _candidate_datasets():
+        raw_df = load_panel_series(ds)
+        spec = ds.spec
+        stats = reporting_completeness(raw_df, spec.train_end)
+        complete = is_reporting_complete(stats)
+        if ds.source == "owid_covid_weekly" and ds.iso_code != "OWID_WRL" and complete:
+            passing.append(ds.iso_code)
+        val_origins, test_origins = panel_origins(ds, raw_df)
+        inc = raw_df[["C", "D"]].astype(float).diff()
+        test_inc = inc.loc[inc.index > test_origins[0]]
+        evaluated = ds.dataset_id in PANEL_DATASETS
+        row: dict[str, object] = {
+            "dataset": ds.dataset_id,
+            "group": ds.group,
+            "label": ds.label,
+            "iso_code": ds.iso_code,
+            "pathogen": ds.pathogen,
+            "freq": spec.freq,
+            "population": float(raw_df["N"].iloc[-1]),
+            "start_date": raw_df.index[0].strftime("%Y-%m-%d"),
+            "end_date": raw_df.index[-1].strftime("%Y-%m-%d"),
+            "n_periods": int(len(raw_df)),
+            "train_end": spec.train_end,
+            "val_end": spec.val_end,
+            "horizon": int(spec.horizon),
+            "n_val_origins": int(len(val_origins)),
+            "n_test_origins": int(len(test_origins)),
+            "first_test_origin": test_origins[0].strftime("%Y-%m-%d"),
+            "last_test_origin": test_origins[-1].strftime("%Y-%m-%d"),
+            "total_cases": float(raw_df["C"].iloc[-1]),
+            "total_deaths": float(raw_df["D"].iloc[-1]),
+            "test_cases": float(test_inc["C"].sum()),
+            "test_deaths": float(test_inc["D"].sum()),
+            "n_post_train": int(stats["n_post_train"]),
+            "zero_case_share_pct": float(stats["zero_case_share"] * 100.0),
+            "zero_death_share_pct": float(stats["zero_death_share"] * 100.0),
+            "reporting_complete": bool(complete),
+            "evaluated": bool(evaluated),
+            "stick_window": tuned[ds.dataset_id][TUNED_VARIANT][0] if evaluated else np.nan,
+            "stick_max_lag": tuned[ds.dataset_id][TUNED_VARIANT][1] if evaluated else np.nan,
+            "stock_window": tuned[ds.dataset_id]["stock_indep_logit"][0] if evaluated else np.nan,
+            "stock_max_lag": tuned[ds.dataset_id]["stock_indep_logit"][1] if evaluated else np.nan,
+        }
+        rows.append(row)
+    if sorted(passing) != sorted(COUNTRY_CODES):
+        raise RuntimeError(
+            f"Evaluated countries {sorted(COUNTRY_CODES)} differ from the countries that pass "
+            f"the reporting-completeness rule {sorted(passing)}"
+        )
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Point accuracy: summary and paired tests
+# ---------------------------------------------------------------------------
+
+POINT_REFERENCE = "dynasir_stick_tuned"
+POINT_COMPARATORS: tuple[str, ...] = (
+    "arima",
+    "persist_last",
+    "persist_mean",
+    "dynasir_const_last",
+    "dynasir_const_mean",
+)
+POINT_METRICS: tuple[str, ...] = ("smape_cases", "smape_deaths")
+SCALE_MODEL = "persist_last"
+POOLED_ID = "pooled_countries"
+
+
+def summarize_point(point_df: pd.DataFrame) -> pd.DataFrame:
+    """Across-origin point accuracy per dataset and model.
+
+    ``rel_mae_*`` is the mean absolute error divided by the mean absolute
+    error of last-observed incidence persistence on the same origins, so that
+    datasets with different count scales can be compared.
+    """
+    rows: list[dict[str, object]] = []
+    for ds_id in PANEL_DATASETS:
+        sub = point_df[point_df["dataset"] == ds_id]
+        scale = sub[sub["model_key"] == SCALE_MODEL]
+        for model_key in rob.model_keys_for(PANEL_DATASETS[ds_id].spec):
+            grp = sub[sub["model_key"] == model_key].sort_values("origin_idx")
+            row: dict[str, object] = {
+                "dataset": ds_id,
+                "model_key": model_key,
+                "model_label": rob.MODEL_LABEL_MAP[model_key],
+                "n_origins": int(len(grp)),
+                "block_len": int(rob.default_block_length(len(grp))),
+            }
+            for outcome in OUTCOMES:
+                sm = grp[f"smape_{outcome}"].to_numpy(dtype=float)
+                lo, hi = rob.moving_block_bootstrap_ci(sm)
+                row[f"mean_smape_{outcome}"] = float(sm.mean())
+                row[f"median_smape_{outcome}"] = float(np.median(sm))
+                row[f"mean_smape_{outcome}_ci_lo"] = float(lo)
+                row[f"mean_smape_{outcome}_ci_hi"] = float(hi)
+                mae = float(grp[f"mae_{outcome}"].mean())
+                mae_scale = float(scale[f"mae_{outcome}"].mean())
+                row[f"mean_mae_{outcome}"] = mae
+                row[f"rel_mae_{outcome}"] = mae / mae_scale if mae_scale > 0.0 else math.nan
+            rows.append(row)
+    out = pd.DataFrame(rows)
+    for outcome in OUTCOMES:
+        out[f"rank_smape_{outcome}"] = (
+            out.groupby("dataset")[f"mean_smape_{outcome}"].rank(method="min").astype(int)
+        )
+    return out
+
+
+def _paired_row(diff: np.ndarray, lag_q: int) -> dict[str, object]:
+    stat, pval, kernel = rob.hln_dm_test(diff, lag_q)
+    lo, hi = rob.moving_block_bootstrap_ci(diff)
+    return {
+        "n_origins": int(len(diff)),
+        "mean_diff": float(diff.mean()),
+        "ci95_lo": float(lo),
+        "ci95_hi": float(hi),
+        "win_rate_pct": float((diff > 0.0).mean() * 100.0),
+        "tie_rate_pct": float((diff == 0.0).mean() * 100.0),
+        "dm_lag_q": int(lag_q),
+        "dm_kernel": kernel,
+        "dm_stat": float(stat),
+        "dm_p": float(pval),
+    }
+
+
+def _pooled_differential(
+    pivots: dict[str, pd.DataFrame], ref: str, comp: str
+) -> tuple[np.ndarray, int]:
+    """Cross-country mean of comparator-minus-reference losses at each origin.
+
+    The countries share one weekly origin grid, so averaging over countries at
+    a fixed origin date keeps the time ordering that the Diebold-Mariano test
+    needs and absorbs the dependence between countries at the same date.
+    """
+    country_ids = [ds.dataset_id for ds in datasets_in_group("country")]
+    stops = [tuple(pivots[ds_id].index) for ds_id in country_ids]
+    if len(set(stops)) != 1:
+        raise RuntimeError("Countries do not share one origin grid; pooling is undefined")
+    diffs = np.vstack(
+        [(pivots[ds_id][comp] - pivots[ds_id][ref]).to_numpy(dtype=float) for ds_id in country_ids]
+    )
+    lag_q = {PANEL_DATASETS[ds_id].spec.overlap_lag_q for ds_id in country_ids}
+    if len(lag_q) != 1:
+        raise RuntimeError("Countries do not share one forecast overlap order")
+    return diffs.mean(axis=0), int(lag_q.pop())
+
+
+def _paired_tests(
+    loss_df: pd.DataFrame,
+    key_col: str,
+    reference: str,
+    comparators: tuple[str, ...],
+    metrics: tuple[tuple[str, str, str], ...],
+) -> pd.DataFrame:
+    """Per-dataset and pooled-country HLN Diebold-Mariano tests.
+
+    ``metrics`` lists (label, loss column, outcome filter); an empty filter
+    means the loss column already identifies the outcome. Differentials are
+    comparator minus reference, so a positive mean favours the reference.
+    Holm adjustment is applied separately within the per-dataset family and
+    within the pooled-country family; both are fixed here in code and were not
+    pre-registered.
+    """
+    rows: list[dict[str, object]] = []
+    for metric_label, loss_col, outcome in metrics:
+        pivots: dict[str, pd.DataFrame] = {}
+        for ds_id in PANEL_DATASETS:
+            sub = loss_df[loss_df["dataset"] == ds_id]
+            if outcome:
+                sub = sub[sub["outcome"] == outcome]
+            pivots[ds_id] = sub.pivot(index="t_stop", columns=key_col, values=loss_col).sort_index()
+        for ds_id, ds in PANEL_DATASETS.items():
+            for comp in comparators:
+                diff = (pivots[ds_id][comp] - pivots[ds_id][reference]).to_numpy(dtype=float)
+                rows.append(
+                    {
+                        "family": "per_dataset",
+                        "dataset": ds_id,
+                        "ref": reference,
+                        "comp": comp,
+                        "metric": metric_label,
+                        **_paired_row(diff, ds.spec.overlap_lag_q),
+                    }
+                )
+        for comp in comparators:
+            diff, lag_q = _pooled_differential(pivots, reference, comp)
+            rows.append(
+                {
+                    "family": "pooled",
+                    "dataset": POOLED_ID,
+                    "ref": reference,
+                    "comp": comp,
+                    "metric": metric_label,
+                    **_paired_row(diff, lag_q),
+                }
+            )
+    out = pd.DataFrame(rows)
+    out["dm_p_holm"] = np.nan
+    for family in ("per_dataset", "pooled"):
+        mask = (out["family"] == family).to_numpy()
+        out.loc[mask, "dm_p_holm"] = rob.holm_adjust(out.loc[mask, "dm_p"].to_numpy(dtype=float))
+    fam_rank = {"pooled": 0, "per_dataset": 1}
+    ds_rank = {POOLED_ID: -1, **{ds_id: i for i, ds_id in enumerate(PANEL_DATASETS)}}
+    met_rank = {m[0]: i for i, m in enumerate(metrics)}
+    comp_rank = {c: i for i, c in enumerate(comparators)}
+    out["_f"] = out["family"].map(fam_rank)
+    out["_d"] = out["dataset"].map(ds_rank)
+    out["_m"] = out["metric"].map(met_rank)
+    out["_c"] = out["comp"].map(comp_rank)
+    return (
+        out.sort_values(["_f", "_d", "_m", "_c"], kind="stable")
+        .drop(columns=["_f", "_d", "_m", "_c"])
+        .reset_index(drop=True)
+    )
+
+
+def compute_point_paired(point_df: pd.DataFrame) -> pd.DataFrame:
+    """Paired tests of the tuned DynaSIR model against each comparator on sMAPE."""
+    return _paired_tests(
+        point_df,
+        "model_key",
+        POINT_REFERENCE,
+        POINT_COMPARATORS,
+        tuple((m, m, "") for m in POINT_METRICS),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Predictive intervals: calibration, summary, and paired tests
+# ---------------------------------------------------------------------------
+
+INTERVAL_REFERENCE = prb.PAIRED_REFERENCE
+INTERVAL_COMPARATORS: tuple[str, ...] = prb.PAIRED_COMPARATORS
+INTERVAL_METRICS: tuple[tuple[str, str, str], ...] = (
+    ("wis_log_cases", "wis_log", "cases"),
+    ("wis_log_deaths", "wis_log", "deaths"),
+)
+
+
+def _order_by_dataset(df: pd.DataFrame, extra: list[str]) -> pd.DataFrame:
+    ds_rank = {ds_id: i for i, ds_id in enumerate(PANEL_DATASETS)}
+    out = df.copy()
+    out["_d"] = out["dataset"].map(ds_rank)
+    if "method" in out.columns:
+        out["_m"] = out["method"].map({m: i for i, m in enumerate(prb.METHOD_KEYS)})
+    else:
+        out["_m"] = 0
+    return (
+        out.sort_values(["_d", *extra], kind="stable").drop(columns=["_d", "_m"]).reset_index(drop=True)
+    )
+
+
+def derive_interval_frames(base_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Per-origin interval scores, their summary, and the calibration-score shift.
+
+    Rolling conformal calibration and scoring are those of Issue `#12`
+    (``probabilistic_rolling_benchmark``), applied to each dataset separately.
+    """
+    interval_df = prb.build_intervals(base_df)
+    scored_df = prb.score_intervals(interval_df)
+    per_origin_df = prb.aggregate_per_origin(scored_df).rename(columns={"cadence": "dataset"})
+    summary_df = prb.summarize_scores(
+        per_origin_df.rename(columns={"dataset": "cadence"})
+    ).rename(columns={"cadence": "dataset"})
+    shift_df = prb.calibration_score_shift(base_df).rename(columns={"cadence": "dataset"})
+    per_origin_df = _order_by_dataset(per_origin_df, ["outcome", "_m", "origin_idx"])
+    summary_df = _order_by_dataset(summary_df, ["outcome", "_m"])
+    shift_df = _order_by_dataset(shift_df, [])
+    return per_origin_df, summary_df, shift_df
+
+
+def compute_interval_paired(per_origin_df: pd.DataFrame) -> pd.DataFrame:
+    """Paired tests of CQR-calibrated DynaSIR against each comparator on log-scale WIS."""
+    return _paired_tests(
+        per_origin_df, "method", INTERVAL_REFERENCE, INTERVAL_COMPARATORS, INTERVAL_METRICS
+    )
+
+
+# ---------------------------------------------------------------------------
+# Figure
+# ---------------------------------------------------------------------------
+
+# (model key, colour, marker, label) for the point-accuracy panels.
+FIG_POINT_MODELS: list[tuple[str, str, str, str]] = [
+    ("dynasir_stick_tuned", "#1D4ED8", "o", "DynaSIR (val-tuned)"),
+    ("dynasir_const_last", "#7C3AED", "s", "Constant-rate DynaSIR (last rates)"),
+    ("arima", "#B45309", "D", "ARIMA (log, d = 1)"),
+    ("persist_last", "#DB2777", "^", "Persistence (last observed)"),
+    ("persist_mean", "#64748B", "v", "Persistence (trailing mean)"),
+]
+# (method key, colour, marker, label) for the interval panels.
+FIG_COVERAGE_METHODS: list[tuple[str, str, str, str]] = [
+    ("dynasir_mc", "#1D4ED8", "o", "DynaSIR VAR-MC (uncalibrated)"),
+    ("dynasir_mc_cqr", "#0F766E", "s", "DynaSIR VAR-MC + CQR"),
+    ("arima_cqr", "#B45309", "D", "ARIMA native + CQR"),
+]
+FIG_WIS_METHODS: list[tuple[str, str, str, str]] = [
+    ("dynasir_mc_cqr", "#0F766E", "s", "DynaSIR VAR-MC + CQR"),
+    ("arima_cqr", "#B45309", "D", "ARIMA native + CQR"),
+    ("persist_last_conformal", "#DB2777", "^", "Persistence (last observed) + conformal"),
+]
+
+
+def _fig_tick_label(ds: PanelDataset) -> str:
+    return "World" if ds.group == "contrast" else ds.iso_code
+
+
+def plot_panel_evaluation(
+    point_summary_df: pd.DataFrame, interval_summary_df: pd.DataFrame, out_path: Path = FIG_PATH
+) -> None:
+    """Render the 2x2 cross-dataset figure.
+
+    Top row: mean sMAPE of new cases and new deaths per dataset and model.
+    Bottom row: empirical coverage of the nominal 95% interval and mean
+    log-scale weighted interval score per dataset; filled markers are new
+    cases, open markers new deaths. A dashed vertical line separates the
+    countries from the contrast and second-pathogen datasets.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    datasets = list(PANEL_DATASETS.values())
+    xpos = np.arange(len(datasets), dtype=float)
+    n_country = len(datasets_in_group("country"))
+    p_idx = point_summary_df.set_index(["dataset", "model_key"])
+    i_idx = interval_summary_df.set_index(["dataset", "outcome", "method"])
+
+    fig, axes = plt.subplots(2, 2, figsize=(15.0, 10.5))
+    fig.suptitle(
+        "Cross-Dataset Validation on Held-Out Rolling Origins (Weekly Incident Outcomes)",
+        fontsize=14,
+        fontweight="bold",
+        y=0.995,
+    )
+
+    def _finish(ax, title: str, ylabel: str) -> None:
+        ax.set_xticks(xpos)
+        ax.set_xticklabels([_fig_tick_label(ds) for ds in datasets], fontsize=10)
+        if n_country < len(datasets):
+            ax.axvline(n_country - 0.5, color="#94A3B8", linestyle="--", linewidth=1.0)
+        ax.set_xlim(-0.6, len(datasets) - 0.4)
+        ax.set_ylabel(ylabel, fontsize=10.5)
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.grid(True, axis="y", alpha=0.3)
+
+    for ax, outcome, letter in ((axes[0, 0], "cases", "a"), (axes[0, 1], "deaths", "b")):
+        offsets = np.linspace(-0.28, 0.28, len(FIG_POINT_MODELS))
+        for off, (mkey, col, mk, _) in zip(offsets, FIG_POINT_MODELS):
+            vals = [float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}"]) for ds in datasets]
+            lo = [
+                float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}_ci_lo"])
+                for ds in datasets
+            ]
+            hi = [
+                float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}_ci_hi"])
+                for ds in datasets
+            ]
+            ax.errorbar(
+                xpos + off,
+                vals,
+                yerr=[np.subtract(vals, lo), np.subtract(hi, vals)],
+                fmt=mk,
+                color=col,
+                markersize=6,
+                elinewidth=1.0,
+                capsize=2,
+                linestyle="none",
+            )
+        ax.set_ylim(0, None)
+        _finish(
+            ax,
+            f"({letter}) New {outcome}: mean sMAPE with block-bootstrap 95% interval",
+            "Mean sMAPE over held-out origins (%)",
+        )
+
+    ax = axes[1, 0]
+    ax.axhline(95.0, color="#64748B", linestyle=":", linewidth=1.2)
+    offsets = np.linspace(-0.26, 0.26, len(FIG_COVERAGE_METHODS))
+    for off, (mkey, col, mk, _) in zip(offsets, FIG_COVERAGE_METHODS):
+        for outcome, face, shift in (("cases", col, -0.05), ("deaths", "white", 0.05)):
+            vals = [float(i_idx.loc[(ds.dataset_id, outcome, mkey), "coverage_95"]) for ds in datasets]
+            ax.plot(xpos + off + shift, vals, linestyle="none", marker=mk, markersize=7,
+                    markerfacecolor=face, markeredgecolor=col, markeredgewidth=1.5)
+    ax.set_ylim(40, 102)
+    _finish(ax, "(c) Empirical coverage of the nominal 95% interval", "Empirical coverage (%)")
+
+    ax = axes[1, 1]
+    offsets = np.linspace(-0.26, 0.26, len(FIG_WIS_METHODS))
+    for off, (mkey, col, mk, _) in zip(offsets, FIG_WIS_METHODS):
+        for outcome, face, shift in (("cases", col, -0.05), ("deaths", "white", 0.05)):
+            vals = [float(i_idx.loc[(ds.dataset_id, outcome, mkey), "mean_wis_log"]) for ds in datasets]
+            ax.plot(xpos + off + shift, vals, linestyle="none", marker=mk, markersize=7,
+                    markerfacecolor=face, markeredgecolor=col, markeredgewidth=1.5)
+    ax.set_ylim(0, None)
+    _finish(
+        ax,
+        "(d) Weighted interval score on the log(1 + y) scale (lower is better)",
+        "Mean weighted interval score",
+    )
+
+    top_handles = [
+        Line2D([0], [0], color=col, marker=mk, linestyle="none", markersize=7, label=lbl)
+        for _, col, mk, lbl in FIG_POINT_MODELS
+    ]
+    fig.legend(handles=top_handles, loc="upper center", ncol=5, fontsize=9.2, frameon=False,
+               bbox_to_anchor=(0.5, 0.965))
+    seen: dict[str, Line2D] = {}
+    for mkey, col, mk, lbl in FIG_COVERAGE_METHODS + FIG_WIS_METHODS:
+        seen.setdefault(
+            mkey, Line2D([0], [0], color=col, marker=mk, linestyle="none", markersize=7, label=lbl)
+        )
+    bottom_handles = list(seen.values()) + [
+        Line2D([0], [0], color="#0F172A", marker="o", linestyle="none", markersize=7,
+               label="New cases (filled)"),
+        Line2D([0], [0], color="#0F172A", marker="o", linestyle="none", markersize=7,
+               markerfacecolor="white", label="New deaths (open)"),
+        Line2D([0], [0], color="#64748B", linestyle=":", linewidth=1.2, label="Nominal level"),
+    ]
+    fig.legend(handles=bottom_handles, loc="lower center", ncol=4, fontsize=9.2, frameon=False,
+               bbox_to_anchor=(0.5, 0.0))
+    plt.tight_layout(rect=[0, 0.055, 1, 0.945], h_pad=2.4)
+    plt.savefig(out_path, dpi=300, bbox_inches="tight", metadata={"Software": None})
+    plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# LaTeX macros and tables
+# ---------------------------------------------------------------------------
+
+# Point models shown in the main-text table (key, macro tag, column label).
+HEADLINE_POINT_MODELS: tuple[tuple[str, str, str], ...] = (
+    ("dynasir_stick_tuned", "Dyn", "DynaSIR"),
+    ("dynasir_const_last", "ConstLast", "Const.\\ rate"),
+    ("arima", "Arima", "ARIMA"),
+    ("persist_last", "PersLast", "Pers.\\ (last)"),
+    ("persist_mean", "PersMean", "Pers.\\ (mean)"),
+)
+EXTRA_POINT_TAGS: dict[str, str] = {
+    "dynasir_stick_default": "DynDef",
+    "dynasir_const_mean": "ConstMean",
+}
+# Interval methods whose log-scale WIS is shown in the main-text table.
+HEADLINE_WIS_METHODS: tuple[str, ...] = ("dynasir_mc_cqr", "arima_cqr", "persist_last_conformal")
+OUTCOME_TAGS: dict[str, str] = {"cases": "Cases", "deaths": "Deaths"}
+OUTCOME_TEX_LABELS: dict[str, str] = {"cases": "New cases", "deaths": "New deaths"}
+GROUP_TEX_LABELS: dict[str, str] = {
+    "country": "Country",
+    "contrast": "Contrast",
+    "pathogen": "Second pathogen",
+    "excluded": "Excluded",
+}
+NOMINAL_PCT = (1.0 - prb.PRIMARY_ALPHA) * 100.0
+
+_MONTHS = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+
+
+def _fmt_date(iso: str) -> str:
+    ts = pd.Timestamp(iso)
+    return f"{ts.day} {_MONTHS[ts.month - 1]} {ts.year}"
+
+
+def _fmt_count(val: float) -> str:
+    return f"{int(round(float(val))):,}"
+
+
+def _fmt_p(p: float) -> str:
+    return prb._fmt_p(p)
+
+
+def _signed(value: float, dec: int) -> str:
+    return f"${float(value):.{dec}f}$"
+
+
+def _ci(lo: float, hi: float, dec: int) -> str:
+    return f"$[{float(lo):.{dec}f}, {float(hi):.{dec}f}]$"
+
+
+def _bold(text: str, flag: bool) -> str:
+    return f"\\textbf{{{text}}}" if flag else text
+
+
+def worst_origin_share(point_df: pd.DataFrame, dataset_id: str, model_key: str) -> tuple[str, float]:
+    """Origin with the largest case MAE of a model and its share of the summed MAE (%)."""
+    sub = point_df[(point_df["dataset"] == dataset_id) & (point_df["model_key"] == model_key)]
+    idx = sub["mae_cases"].idxmax()
+    return str(sub.loc[idx, "t_stop"]), float(sub.loc[idx, "mae_cases"] / sub["mae_cases"].sum() * 100.0)
+
+
+def render_panel_latex(
+    inventory_df: pd.DataFrame,
+    point_df: pd.DataFrame,
+    point_summary_df: pd.DataFrame,
+    point_paired_df: pd.DataFrame,
+    interval_summary_df: pd.DataFrame,
+    interval_paired_df: pd.DataFrame,
+    shift_df: pd.DataFrame,
+) -> str:
+    """Render deterministic LaTeX macros and table rows from the derived frames."""
+    inv_idx = inventory_df.set_index("dataset")
+    p_idx = point_summary_df.set_index(["dataset", "model_key"])
+    i_idx = interval_summary_df.set_index(["dataset", "outcome", "method"])
+    pp_idx = point_paired_df.set_index(["family", "dataset", "metric", "comp"])
+    ip_idx = interval_paired_df.set_index(["family", "dataset", "metric", "comp"])
+    s_idx = shift_df.set_index(["dataset", "outcome", "model", "split"])
+    countries = datasets_in_group("country")
+    country_ids = [ds.dataset_id for ds in countries]
+    point_tags = {k: t for k, t, _ in HEADLINE_POINT_MODELS} | EXTRA_POINT_TAGS
+
+    lines: list[str] = [
+        "% Auto-generated by src/scripts/panel_benchmark.py; do not edit manually.",
+    ]
+
+    def macro(name: str, body: str) -> None:
+        if not name.isalpha():
+            raise ValueError(f"Macro name must contain letters only: {name}")
+        lines.append(f"\\newcommand{{\\{name}}}{{{body}}}")
+
+    # Protocol and inventory
+    first = inv_idx.loc[country_ids[0]]
+    macro("PanelCountryCount", str(len(countries)))
+    macro("PanelCandidateCount", str(len(COUNTRY_CANDIDATES)))
+    macro("PanelDatasetCount", str(len(PANEL_DATASETS)))
+    macro("PanelWeeks", str(int(first["n_periods"])))
+    macro("PanelHorizon", str(int(first["horizon"])))
+    macro("PanelValOrigins", str(int(first["n_val_origins"])))
+    macro("PanelTestOrigins", str(int(first["n_test_origins"])))
+    macro("PanelWindowStart", _fmt_date(str(first["start_date"])))
+    macro("PanelWindowEnd", _fmt_date(str(first["end_date"])))
+    macro("PanelTrainEnd", _fmt_date(str(first["train_end"])))
+    macro("PanelValEnd", _fmt_date(str(first["val_end"])))
+    macro("PanelFirstTestOrigin", _fmt_date(str(first["first_test_origin"])))
+    macro("PanelLastTestOrigin", _fmt_date(str(first["last_test_origin"])))
+    macro("PanelMCReplicates", str(int(M_REPLICATES)))
+    first_spec = countries[0].spec
+    macro("PanelRecoveryLag", str(int(first_spec.recovery_lag)))
+    macro("PanelRecentMeanSteps", str(int(first_spec.recent_mean_steps)))
+    macro("PanelDmLag", str(int(first_spec.overlap_lag_q)))
+    macro("PanelZeroShareLimit", f"{MAX_ZERO_WEEK_SHARE * 100.0:.0f}")
+    excluded = inventory_df[inventory_df["group"] == "excluded"]
+    macro("PanelExcludedCount", str(len(excluded)))
+    macro("PanelExcludedLabels", ", ".join(str(v) for v in excluded["label"]))
+    macro("PanelExcludedZeroCaseShare", f"{float(excluded['zero_case_share_pct'].max()):.1f}")
+    macro("PanelExcludedZeroDeathShare", f"{float(excluded['zero_death_share_pct'].max()):.1f}")
+    populations = inv_idx.loc[country_ids, "population"].to_numpy(dtype=float) / 1e6
+    macro("PanelCountryPopMin", f"{float(populations.min()):,.0f}")
+    macro("PanelCountryPopMax", f"{float(populations.max()):,.0f}")
+
+    for ds in PANEL_DATASETS.values():
+        row = inv_idx.loc[ds.dataset_id]
+        macro(f"Panel{ds.tag}TunedWindow", str(int(row["stick_window"])))
+        macro(f"Panel{ds.tag}TunedLag", str(int(row["stick_max_lag"])))
+        macro(
+            f"Panel{ds.tag}ZeroDeathWeeks",
+            str(int(round(float(row["zero_death_share_pct"]) / 100.0 * int(row["n_post_train"])))),
+        )
+        for mkey, mtag in point_tags.items():
+            prow = p_idx.loc[(ds.dataset_id, mkey)]
+            for outcome, otag in OUTCOME_TAGS.items():
+                macro(f"Panel{ds.tag}{mtag}Smape{otag}", f"{float(prow[f'mean_smape_{outcome}']):.1f}")
+                macro(
+                    f"Panel{ds.tag}{mtag}MedSmape{otag}",
+                    f"{float(prow[f'median_smape_{outcome}']):.1f}",
+                )
+                macro(f"Panel{ds.tag}{mtag}RelMae{otag}", f"{float(prow[f'rel_mae_{outcome}']):.2f}")
+        for outcome, otag in OUTCOME_TAGS.items():
+            for mkey, mtag in prb.METHOD_TAGS.items():
+                irow = i_idx.loc[(ds.dataset_id, outcome, mkey)]
+                macro(f"Panel{ds.tag}{otag}{mtag}Cov", f"{float(irow['coverage_95']):.1f}")
+                macro(f"Panel{ds.tag}{otag}{mtag}WisLog", f"{float(irow['mean_wis_log']):.3f}")
+            for split, stag in (("validation", "Val"), ("test", "Test")):
+                srow = s_idx.loc[(ds.dataset_id, outcome, "dynasir", split)]
+                macro(
+                    f"Panel{ds.tag}{otag}Score{stag}",
+                    f"{float(srow[f'abs_log_residual_{prb._qname(0.95)}']):.2f}",
+                )
+                macro(
+                    f"Panel{ds.tag}{otag}CqrScore{stag}",
+                    _signed(float(srow[f"cqr95_score_{prb._qname(0.95)}"]), 2),
+                )
+
+    # Six-country aggregates of the headline point models
+    headline_keys = [k for k, _, _ in HEADLINE_POINT_MODELS]
+    for outcome, otag in OUTCOME_TAGS.items():
+        col = f"mean_smape_{outcome}"
+        for mkey, mtag, _ in HEADLINE_POINT_MODELS:
+            mean_val = float(np.mean([float(p_idx.loc[(d, mkey), col]) for d in country_ids]))
+            macro(f"PanelCountryMean{mtag}Smape{otag}", f"{mean_val:.1f}")
+        dyn = {d: float(p_idx.loc[(d, POINT_REFERENCE), col]) for d in country_ids}
+        for mkey, mtag, _ in HEADLINE_POINT_MODELS[1:]:
+            n_lower = sum(dyn[d] < float(p_idx.loc[(d, mkey), col]) for d in country_ids)
+            macro(f"PanelDynLowerThan{mtag}{otag}", str(int(n_lower)))
+        n_lowest = sum(
+            dyn[d] <= min(float(p_idx.loc[(d, k), col]) for k in headline_keys) for d in country_ids
+        )
+        macro(f"PanelDynLowest{otag}", str(int(n_lowest)))
+        n_rel = sum(
+            float(p_idx.loc[(d, POINT_REFERENCE), f"rel_mae_{outcome}"]) < 1.0 for d in country_ids
+        )
+        macro(f"PanelDynRelMaeBelowOne{otag}", str(int(n_rel)))
+
+    # Paired point tests
+    comp_tags = {k: t for k, t, _ in HEADLINE_POINT_MODELS} | EXTRA_POINT_TAGS
+    for metric, otag in (("smape_cases", "Cases"), ("smape_deaths", "Deaths")):
+        for comp in POINT_COMPARATORS:
+            row = pp_idx.loc[("pooled", POOLED_ID, metric, comp)]
+            base = f"PanelPool{comp_tags[comp]}{otag}"
+            macro(f"{base}Diff", _signed(float(row["mean_diff"]), 1))
+            macro(f"{base}Ci", _ci(float(row["ci95_lo"]), float(row["ci95_hi"]), 1))
+            macro(f"{base}Win", f"{float(row['win_rate_pct']):.1f}")
+            macro(f"{base}P", _fmt_p(float(row["dm_p"])))
+            macro(f"{base}PHolm", _fmt_p(float(row["dm_p_holm"])))
+            macro(f"{base}PHolmProse", prb._fmt_p_prose(float(row["dm_p_holm"]), "Holm"))
+
+    def family_macros(df: pd.DataFrame, prefix: str) -> None:
+        for family, ftag in (("pooled", "Pooled"), ("per_dataset", "Dataset")):
+            fam = df[df["family"] == family]
+            sig = fam[fam["dm_p_holm"] < 0.05]
+            macro(f"{prefix}{ftag}FamilySize", str(len(fam)))
+            macro(f"{prefix}{ftag}Significant", str(len(sig)))
+            macro(f"{prefix}{ftag}SignificantFavourRef", str(int((sig["mean_diff"] > 0.0).sum())))
+            macro(f"{prefix}{ftag}Unadjusted", str(int((fam["dm_p"] < 0.05).sum())))
+
+    family_macros(point_paired_df, "PanelPoint")
+    family_macros(interval_paired_df, "PanelInterval")
+
+    # Paired interval tests (pooled)
+    for metric, otag in (("wis_log_cases", "Cases"), ("wis_log_deaths", "Deaths")):
+        for comp in INTERVAL_COMPARATORS:
+            row = ip_idx.loc[("pooled", POOLED_ID, metric, comp)]
+            base = f"PanelIntPool{prb.METHOD_TAGS[comp]}{otag}"
+            macro(f"{base}Diff", _signed(float(row["mean_diff"]), 3))
+            macro(f"{base}Ci", _ci(float(row["ci95_lo"]), float(row["ci95_hi"]), 3))
+            macro(f"{base}P", _fmt_p(float(row["dm_p"])))
+            macro(f"{base}PHolm", _fmt_p(float(row["dm_p_holm"])))
+            macro(f"{base}PHolmProse", prb._fmt_p_prose(float(row["dm_p_holm"]), "Holm"))
+
+    # Coverage of the country panels (two outcomes per country)
+    c_sum = interval_summary_df[interval_summary_df["dataset"].isin(country_ids)]
+    macro("PanelCountryPanelCount", str(len(country_ids) * len(OUTCOMES)))
+    for mkey, mtag in (("dynasir_mc", "McRaw"), ("dynasir_mc_cqr", "McCqr"), ("arima_cqr", "ArimaCqr")):
+        sub = c_sum[c_sum["method"] == mkey]
+        cov = sub["coverage_95"].to_numpy(dtype=float)
+        macro(f"PanelCountry{mtag}CovMin", f"{float(cov.min()):.1f}")
+        macro(f"PanelCountry{mtag}CovMax", f"{float(cov.max()):.1f}")
+        macro(f"PanelCountry{mtag}BelowNominal", str(int((cov < NOMINAL_PCT).sum())))
+        macro(f"PanelCountry{mtag}AtLeastNominal", str(int((cov >= NOMINAL_PCT).sum())))
+        inside = (sub["coverage_95_ci_lo"] <= NOMINAL_PCT) & (sub["coverage_95_ci_hi"] >= NOMINAL_PCT)
+        macro(f"PanelCountry{mtag}CiCoverNominal", str(int(inside.sum())))
+    for outcome, otag in OUTCOME_TAGS.items():
+        n_better = sum(
+            float(i_idx.loc[(d, outcome, "dynasir_mc_cqr"), "mean_wis_log"])
+            < float(i_idx.loc[(d, outcome, "arima_cqr"), "mean_wis_log"])
+            for d in country_ids
+        )
+        macro(f"PanelMcCqrLowerWisThanArimaCqr{otag}", str(int(n_better)))
+
+    # Panels whose calibration scores shrink between validation and test origins
+    for column, ctag in (
+        (f"abs_log_residual_{prb._qname(0.95)}", "AbsScore"),
+        (f"cqr95_score_{prb._qname(0.95)}", "CqrScore"),
+    ):
+        n_falls = sum(
+            float(s_idx.loc[(d, outcome, "dynasir", "test"), column])
+            < float(s_idx.loc[(d, outcome, "dynasir", "validation"), column])
+            for d in country_ids
+            for outcome in OUTCOMES
+        )
+        macro(f"PanelCountry{ctag}Falls", str(int(n_falls)))
+
+    # Largest single-origin error of the tuned model on the global contrast
+    for ds in datasets_in_group("contrast"):
+        t_worst, share = worst_origin_share(point_df, ds.dataset_id, POINT_REFERENCE)
+        macro(f"Panel{ds.tag}WorstOrigin", _fmt_date(t_worst))
+        macro(f"Panel{ds.tag}WorstShare", f"{share:.1f}")
+
+    def block(name: str, rows: list[str]) -> None:
+        lines.append(f"\\newcommand{{\\{name}}}{{%")
+        lines.extend(rows)
+        lines.append("}")
+
+    ordered = (
+        countries + datasets_in_group("contrast") + datasets_in_group("pathogen")
+    )
+
+    # Main-text point table
+    rows: list[str] = []
+    n_cols = 2 + 2 * len(HEADLINE_POINT_MODELS)
+
+    def point_cells(values: dict[str, dict[str, float]]) -> list[str]:
+        cells: list[str] = []
+        for outcome in OUTCOMES:
+            best = min(values[outcome].values())
+            for mkey, _, _ in HEADLINE_POINT_MODELS:
+                val = values[outcome][mkey]
+                cells.append(_bold(f"{val:.1f}", val == best))
+        return cells
+
+    prev_group = ""
+    for ds in ordered:
+        if prev_group == "country" and ds.group != "country":
+            rows.append("\\midrule")
+            means = {
+                outcome: {
+                    mkey: float(
+                        np.mean([float(p_idx.loc[(d, mkey), f"mean_smape_{outcome}"]) for d in country_ids])
+                    )
+                    for mkey, _, _ in HEADLINE_POINT_MODELS
+                }
+                for outcome in OUTCOMES
+            }
+            rows.append(
+                " & ".join(["\\textit{Six-country mean}", "", *point_cells(means)]) + " \\\\"
+            )
+            rows.append("\\midrule")
+        values = {
+            outcome: {
+                mkey: float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}"])
+                for mkey, _, _ in HEADLINE_POINT_MODELS
+            }
+            for outcome in OUTCOMES
+        }
+        tuned = f"$({int(inv_idx.loc[ds.dataset_id, 'stick_window'])}, {int(inv_idx.loc[ds.dataset_id, 'stick_max_lag'])})$"
+        rows.append(" & ".join([ds.label, tuned, *point_cells(values)]) + " \\\\")
+        prev_group = ds.group
+    block("PanelPointTableRows", rows)
+    macro("PanelPointTableColumns", str(n_cols))
+
+    # Main-text interval table
+    rows = []
+    prev_group = ""
+    for ds in ordered:
+        if prev_group == "country" and ds.group != "country":
+            rows.append("\\midrule")
+        cells = [ds.label]
+        for outcome in OUTCOMES:
+            wis = {
+                m: float(i_idx.loc[(ds.dataset_id, outcome, m), "mean_wis_log"])
+                for m in HEADLINE_WIS_METHODS
+            }
+            best = min(wis.values())
+            cells += [
+                f"{float(i_idx.loc[(ds.dataset_id, outcome, 'dynasir_mc'), 'coverage_95']):.1f}",
+                f"{float(i_idx.loc[(ds.dataset_id, outcome, 'dynasir_mc_cqr'), 'coverage_95']):.1f}",
+            ]
+            cells += [_bold(f"{wis[m]:.3f}", wis[m] == best) for m in HEADLINE_WIS_METHODS]
+        rows.append(" & ".join(cells) + " \\\\")
+        prev_group = ds.group
+    block("PanelIntervalTableRows", rows)
+
+    # Supplementary inventory
+    rows = []
+    for _, row in inventory_df.iterrows():
+        tuned = (
+            f"$({int(row['stick_window'])}, {int(row['stick_max_lag'])})$"
+            if bool(row["evaluated"])
+            else "--"
+        )
+        rows.append(
+            " & ".join(
+                [
+                    str(row["label"]),
+                    GROUP_TEX_LABELS[str(row["group"])],
+                    f"{float(row['population']) / 1e6:,.1f}",
+                    str(int(row["n_periods"])),
+                    f"{int(row['n_val_origins'])} / {int(row['n_test_origins'])}",
+                    _fmt_count(row["test_cases"]),
+                    _fmt_count(row["test_deaths"]),
+                    f"{float(row['zero_case_share_pct']):.1f}",
+                    f"{float(row['zero_death_share_pct']):.1f}",
+                    tuned,
+                ]
+            )
+            + " \\\\"
+        )
+    block("PanelDatasetTableRows", rows)
+
+    # Supplementary full point table
+    rows = []
+    for d_idx, ds in enumerate(ordered):
+        if d_idx > 0:
+            rows.append("\\midrule")
+        k_origins = int(p_idx.loc[(ds.dataset_id, POINT_REFERENCE), "n_origins"])
+        rows.append(f"\\multicolumn{{9}}{{l}}{{\\textit{{{ds.label}, $K = {k_origins}$}}}} \\\\")
+        for mkey in rob.model_keys_for(ds.spec):
+            prow = p_idx.loc[(ds.dataset_id, mkey)]
+            cells = [rob.MODEL_TEX_LABELS[mkey]]
+            for outcome in OUTCOMES:
+                rel = float(prow[f"rel_mae_{outcome}"])
+                cells += [
+                    f"{float(prow[f'mean_smape_{outcome}']):.1f}",
+                    _ci(
+                        float(prow[f"mean_smape_{outcome}_ci_lo"]),
+                        float(prow[f"mean_smape_{outcome}_ci_hi"]),
+                        1,
+                    ),
+                    f"{float(prow[f'median_smape_{outcome}']):.1f}",
+                    f"{rel:.2f}" if rel < 1000.0 else f"{rel:,.0f}",
+                ]
+            rows.append(" & ".join(cells) + " \\\\")
+    block("PanelPointFullTableRows", rows)
+
+    def paired_rows(
+        df_idx: pd.DataFrame,
+        metrics: tuple[tuple[str, str], ...],
+        comparators: tuple[str, ...],
+        labels: dict[str, str],
+        dec: int,
+    ) -> list[str]:
+        out_rows: list[str] = []
+        blocks = [("pooled", POOLED_ID, f"Six countries pooled, $K = {int(first['n_test_origins'])}$")]
+        blocks += [("per_dataset", ds.dataset_id, ds.label) for ds in ordered]
+        for b_idx, (family, ds_id, title) in enumerate(blocks):
+            if b_idx > 0:
+                out_rows.append("\\midrule")
+            out_rows.append(f"\\multicolumn{{8}}{{l}}{{\\textit{{{title}}}}} \\\\")
+            for metric, olabel in metrics:
+                for comp in comparators:
+                    row = df_idx.loc[(family, ds_id, metric, comp)]
+                    kern = "" if str(row["dm_kernel"]) == "rectangular" else r"{}$^{\dagger}$"
+                    out_rows.append(
+                        " & ".join(
+                            [
+                                labels[comp],
+                                olabel,
+                                _signed(float(row["mean_diff"]), dec),
+                                _ci(float(row["ci95_lo"]), float(row["ci95_hi"]), dec),
+                                f"{float(row['win_rate_pct']):.1f}",
+                                f"{_signed(float(row['dm_stat']), 2)}{kern}",
+                                _fmt_p(float(row["dm_p"])),
+                                _fmt_p(float(row["dm_p_holm"])),
+                            ]
+                        )
+                        + " \\\\"
+                    )
+        return out_rows
+
+    block(
+        "PanelPointPairedTableRows",
+        paired_rows(
+            pp_idx,
+            (("smape_cases", "Cases"), ("smape_deaths", "Deaths")),
+            POINT_COMPARATORS,
+            rob.MODEL_TEX_LABELS,
+            1,
+        ),
+    )
+    block(
+        "PanelIntervalPairedTableRows",
+        paired_rows(
+            ip_idx,
+            (("wis_log_cases", "Cases"), ("wis_log_deaths", "Deaths")),
+            INTERVAL_COMPARATORS,
+            prb.METHOD_TEX_LABELS,
+            3,
+        ),
+    )
+
+    # Supplementary full interval table
+    rows = []
+    first_block = True
+    for ds in ordered:
+        for outcome in OUTCOMES:
+            if not first_block:
+                rows.append("\\midrule")
+            first_block = False
+            rows.append(
+                f"\\multicolumn{{8}}{{l}}{{\\textit{{{ds.label}, {OUTCOME_TEX_LABELS[outcome].lower()}}}}} \\\\"
+            )
+            for mkey in prb.METHOD_KEYS:
+                irow = i_idx.loc[(ds.dataset_id, outcome, mkey)]
+                rows.append(
+                    " & ".join(
+                        [
+                            prb.METHOD_TEX_LABELS[mkey],
+                            f"{float(irow['coverage_95']):.1f}",
+                            _ci(float(irow["coverage_95_ci_lo"]), float(irow["coverage_95_ci_hi"]), 1),
+                            f"{float(irow['coverage_80']):.1f}",
+                            f"{float(irow['coverage_50']):.1f}",
+                            f"{float(irow['median_rel_width_95']):.2f}",
+                            f"{float(irow['mean_log_width_95']):.2f}",
+                            f"{float(irow['mean_wis_log']):.3f}",
+                        ]
+                    )
+                    + " \\\\"
+                )
+    block("PanelIntervalFullTableRows", rows)
+
+    # Supplementary calibration-score shift (DynaSIR)
+    rows = []
+    q_col = f"abs_log_residual_{prb._qname(0.95)}"
+    for ds in ordered:
+        for outcome in OUTCOMES:
+            val = s_idx.loc[(ds.dataset_id, outcome, "dynasir", "validation")]
+            tst = s_idx.loc[(ds.dataset_id, outcome, "dynasir", "test")]
+            rows.append(
+                " & ".join(
+                    [
+                        ds.label,
+                        OUTCOME_TEX_LABELS[outcome],
+                        f"{float(val[q_col]):.2f}",
+                        f"{float(tst[q_col]):.2f}",
+                        _signed(float(val["cqr95_score_q950"]), 2),
+                        _signed(float(tst["cqr95_score_q950"]), 2),
+                        f"{float(val['raw_log_width_95_mean']):.2f}",
+                        f"{float(tst['raw_log_width_95_mean']):.2f}",
+                    ]
+                )
+                + " \\\\"
+            )
+    block("PanelShiftTableRows", rows)
+
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Output pipeline and command line
+# ---------------------------------------------------------------------------
+
+
+def derive_frames(
+    val_grid_df: pd.DataFrame, point_df: pd.DataFrame, base_df: pd.DataFrame
+) -> dict[str, pd.DataFrame]:
+    """Every derived table from the three committed model-fit tables."""
+    interval_origin_df, interval_summary_df, shift_df = derive_interval_frames(base_df)
+    return {
+        "inventory": build_dataset_inventory(val_grid_df),
+        "point_summary": summarize_point(point_df),
+        "point_paired": compute_point_paired(point_df),
+        "interval_origin": interval_origin_df,
+        "interval_summary": interval_summary_df,
+        "interval_paired": compute_interval_paired(interval_origin_df),
+        "shift": shift_df,
+    }
+
+
+def render_from_frames(point_df: pd.DataFrame, frames: dict[str, pd.DataFrame]) -> str:
+    return render_panel_latex(
+        frames["inventory"],
+        point_df,
+        frames["point_summary"],
+        frames["point_paired"],
+        frames["interval_summary"],
+        frames["interval_paired"],
+        frames["shift"],
+    )
+
+
+DERIVED_CSV_PATHS: dict[str, Path] = {
+    "inventory": DATASET_CSV_PATH,
+    "point_summary": POINT_SUMMARY_CSV_PATH,
+    "point_paired": POINT_PAIRED_CSV_PATH,
+    "interval_origin": INTERVAL_ORIGIN_CSV_PATH,
+    "interval_summary": INTERVAL_SUMMARY_CSV_PATH,
+    "interval_paired": INTERVAL_PAIRED_CSV_PATH,
+    "shift": SHIFT_CSV_PATH,
+}
+
+
+def _write_derived_outputs(
+    val_grid_df: pd.DataFrame, point_df: pd.DataFrame, base_df: pd.DataFrame
+) -> None:
+    """Derive every table, macro, and figure and write them.
+
+    Every artifact is first rendered to a temporary sibling file; the renames
+    happen only after all of them were produced.
+    """
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    LATEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+    frames = derive_frames(val_grid_df, point_df, base_df)
+    latex_tex = render_from_frames(point_df, frames)
+
+    staged: list[tuple[Path, Path]] = []
+
+    def stage(path: Path, writer) -> None:
+        tmp = path.with_name(path.stem + ".tmp" + path.suffix)
+        writer(tmp)
+        staged.append((tmp, path))
+
+    stage(
+        FIG_PATH,
+        lambda t: plot_panel_evaluation(frames["point_summary"], frames["interval_summary"], t),
+    )
+    for key, path in DERIVED_CSV_PATHS.items():
+        stage(path, lambda t, k=key: frames[k].to_csv(t, index=False))
+    stage(LATEX_PATH, lambda t: t.write_text(latex_tex, encoding="utf-8"))
+    for tmp, path in staged:
+        os.replace(tmp, path)
+    for key, path in DERIVED_CSV_PATHS.items():
+        print(f"[OK] Saved {path} ({len(frames[key])} rows)", flush=True)
+    print(f"[OK] Saved {LATEX_PATH}", flush=True)
+    print(f"[OK] Saved {FIG_PATH}", flush=True)
+
+
+def read_committed_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """The three committed model-fit tables with exact float round-tripping."""
+    return (
+        rob._read_committed_csv(VAL_CSV_PATH),
+        rob._read_committed_csv(POINT_ORIGIN_CSV_PATH),
+        rob._read_committed_csv(BASE_CSV_PATH),
+    )
+
+
+def _run_render_stage() -> None:
+    """Rebuild every derived artifact from the committed model-fit CSVs (no forecasting)."""
+    _write_derived_outputs(*read_committed_inputs())
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Cross-dataset validation panel (#13): six countries, the global contrast, "
+            "and a second pathogen under one rolling-origin protocol."
+        )
+    )
+    parser.add_argument(
+        "--stage",
+        choices=("all", "render"),
+        default="all",
+        help=(
+            "'all' reruns validation and every forecast; 'render' only rebuilds the derived "
+            "tables, macros, and figure from the committed model-fit CSVs (no forecasting)."
+        ),
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="Worker processes for the origins (results do not depend on it).",
+    )
+    args = parser.parse_args()
+    rob.silence_third_party_noise()
+    if args.stage == "render":
+        _run_render_stage()
+        return
+    val_grid_df, best = run_validation(args.workers)
+    point_df, base_df = run_forecasts(best, args.workers)
+    # Round-trip through CSV text so that a full run and a later render agree byte for byte.
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    rob._atomic_write(VAL_CSV_PATH, lambda t: val_grid_df.to_csv(t, index=False))
+    rob._atomic_write(POINT_ORIGIN_CSV_PATH, lambda t: point_df.to_csv(t, index=False))
+    rob._atomic_write(BASE_CSV_PATH, lambda t: base_df.to_csv(t, index=False))
+    _run_render_stage()
+
+
+if __name__ == "__main__":
+    main()

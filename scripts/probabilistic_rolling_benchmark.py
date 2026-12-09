@@ -471,22 +471,26 @@ def forecast_origin_probabilistic(
     tuned: tuple[int, int],
     n_paths: int,
     rng: np.random.Generator,
+    comparator_window: int | None = None,
 ) -> dict[str, dict[str, np.ndarray]]:
     """All base forecasts of one origin from a (possibly full) raw frame.
 
     The only access to ``raw_df`` is through ``truncate_raw``. Output: for each
     outcome, the DynaSIR point forecast and VAR-MC quantiles, the ARIMA point
     forecast and native quantiles, and the two incidence-persistence point
-    forecasts, each of shape (H,).
+    forecasts, each of shape (H,). The ARIMA comparator is fitted to the
+    series smoothed with ``comparator_window``; ``None`` (the default) uses
+    the tuned DynaSIR window, so that both forecast the same series.
     """
     raw_tr = truncate_raw(raw_df, t0)
     window, max_lag = int(tuned[0]), int(tuned[1])
+    cmp_window = window if comparator_window is None else int(comparator_window)
     df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, TUNED_VARIANT, window)
     sim = simulate_incident_paths(df_tr, fit_df, spec, TUNED_VARIANT, max_lag, n_paths, rng)
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        fit_ref = DataContainer(raw_tr, window=window).data[["C", "D", "I", "R", "N"]].dropna()
+        fit_ref = DataContainer(raw_tr, window=cmp_window).data[["C", "D", "I", "R", "N"]].dropna()
 
     raw_inc = {
         "cases": raw_tr["C"].astype(float).diff().to_numpy()[1:],

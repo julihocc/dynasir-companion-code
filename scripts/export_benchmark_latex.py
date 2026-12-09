@@ -44,6 +44,11 @@ def _cmd(name: str, value: str) -> str:
     return f"\\newcommand{{\\{name}}}{{{value}}}"
 
 
+def _tex_label(model_name: object) -> str:
+    """Typeset a CSV model name for LaTeX (math mode for the ARIMA specification)."""
+    return str(model_name).replace("(log, d=1)", r"($\log$, $d=1$)")
+
+
 def render_benchmark_latex(
     results_df: pd.DataFrame,
     date_matched_df: pd.DataFrame,
@@ -56,7 +61,21 @@ def render_benchmark_latex(
     nav = by_key["naive"]
     sta = by_key["static_sird"]
     ari = by_key["arima"]
+    arl = by_key["arma_levels"]
     trn = by_key["linear_trend"]
+    pla = by_key["persist_last"]
+    pme = by_key["persist_mean"]
+    sna = by_key["seasonal_naive"]
+
+    # Strongest comparator per outcome among every row that is not a DynaSIR
+    # forecast (lowest incident MAPE), so that the prose cannot overstate the
+    # margin when a new baseline is added.
+    comp_df = results_df[~results_df["short_key"].astype(str).str.startswith("dynasir")]
+    best_case = comp_df.loc[comp_df["mape_incident_cases"].astype(float).idxmin()]
+    best_death = comp_df.loc[comp_df["mape_incident_deaths"].astype(float).idxmin()]
+
+    def _rel_red(ref: float, cand: float) -> float:
+        return (float(ref) - float(cand)) / float(ref) * 100.0
 
     rel_case_vs_naive = (
         (float(nav["mape_incident_cases"]) - float(dyn["mape_incident_cases"]))
@@ -109,6 +128,50 @@ def render_benchmark_latex(
         _cmd("ArimaCaseMAPE", _fmt_dec1(ari["mape_incident_cases"])),
         _cmd("ArimaDeathMAE", _fmt_dec1(ari["mae_incident_deaths"])),
         _cmd("ArimaDeathMAPE", _fmt_dec1(ari["mape_incident_deaths"])),
+        _cmd("ArmaLevelsCaseMAE", _fmt_int(arl["mae_incident_cases"])),
+        _cmd("ArmaLevelsCaseMAPE", _fmt_dec1(arl["mape_incident_cases"])),
+        _cmd("ArmaLevelsDeathMAE", _fmt_dec1(arl["mae_incident_deaths"])),
+        _cmd("ArmaLevelsDeathMAPE", _fmt_dec1(arl["mape_incident_deaths"])),
+        _cmd("PersistLastCaseMAE", _fmt_count(pla["mae_incident_cases"])),
+        _cmd("PersistLastCaseMAPE", _fmt_dec1(pla["mape_incident_cases"])),
+        _cmd("PersistLastDeathMAE", _fmt_dec1(pla["mae_incident_deaths"])),
+        _cmd("PersistLastDeathMAPE", _fmt_dec1(pla["mape_incident_deaths"])),
+        _cmd("PersistMeanCaseMAE", _fmt_count(pme["mae_incident_cases"])),
+        _cmd("PersistMeanCaseMAPE", _fmt_dec1(pme["mape_incident_cases"])),
+        _cmd("PersistMeanDeathMAE", _fmt_dec1(pme["mae_incident_deaths"])),
+        _cmd("PersistMeanDeathMAPE", _fmt_dec1(pme["mape_incident_deaths"])),
+        _cmd("SeasonalNaiveCaseMAE", _fmt_count(sna["mae_incident_cases"])),
+        _cmd("SeasonalNaiveCaseMAPE", _fmt_dec1(sna["mape_incident_cases"])),
+        _cmd("SeasonalNaiveDeathMAE", _fmt_dec1(sna["mae_incident_deaths"])),
+        _cmd("SeasonalNaiveDeathMAPE", _fmt_dec1(sna["mape_incident_deaths"])),
+        _cmd("BestCompCaseName", _tex_label(best_case["model"])),
+        _cmd("BestCompCaseMAPE", _fmt_dec1(best_case["mape_incident_cases"])),
+        _cmd("BestCompDeathName", _tex_label(best_death["model"])),
+        _cmd("BestCompDeathMAPE", _fmt_dec1(best_death["mape_incident_deaths"])),
+        _cmd(
+            "RelRedCaseVsBestComp",
+            _fmt_dec1(_rel_red(best_case["mape_incident_cases"], dyn["mape_incident_cases"])),
+        ),
+        _cmd(
+            "RelRedDeathVsBestComp",
+            _fmt_dec1(_rel_red(best_death["mape_incident_deaths"], dyn["mape_incident_deaths"])),
+        ),
+        _cmd(
+            "AbsMapeGapCaseVsBestComp",
+            _fmt_dec1(float(best_case["mape_incident_cases"]) - float(dyn["mape_incident_cases"])),
+        ),
+        _cmd(
+            "AbsMapeGapDeathVsBestComp",
+            _fmt_dec1(float(best_death["mape_incident_deaths"]) - float(dyn["mape_incident_deaths"])),
+        ),
+        _cmd(
+            "AbsMaeRedCaseVsBestComp",
+            _fmt_dec1(float(best_case["mae_incident_cases"]) - float(dyn["mae_incident_cases"])),
+        ),
+        _cmd(
+            "AbsMaeRedDeathVsBestComp",
+            _fmt_dec1(float(best_death["mae_incident_deaths"]) - float(dyn["mae_incident_deaths"])),
+        ),
         _cmd("TrendCaseMAE", _fmt_int(trn["mae_incident_cases"])),
         _cmd("TrendCaseMAPE", _fmt_pct_cell(trn["mape_incident_cases"])),
         _cmd("TrendDeathMAE", _fmt_dec1(trn["mae_incident_deaths"])),
@@ -126,7 +189,7 @@ def render_benchmark_latex(
         _cmd("DynasirIncCovDeaths", _fmt_dec1(dyn["coverage_incident_deaths_95"])),
     ]
 
-    # Table 1 rows (5 primary models, ranked by incident case MAPE)
+    # Table 1 rows (primary models, ranked by incident case MAPE)
     main_df = (
         results_df[results_df["in_main_table"].astype(bool)]
         .sort_values(by=["mape_incident_cases", "mape_incident_deaths"], ascending=True)
@@ -152,24 +215,28 @@ def render_benchmark_latex(
         if float(row["mape_incident_deaths"]) <= best_d_mape + 1e-12:
             d_mape_str = f"\\textbf{{{d_mape_str}}}"
         main_rows_tex.append(
-            f"{row['model']} & {c_mae_str} & {c_mape_str} & {d_mae_str} & {d_mape_str} \\\\"
+            f"{_tex_label(row['model'])} & {c_mae_str} & {c_mape_str} & {d_mae_str} & {d_mape_str} \\\\"
         )
     lines.append(_cmd("BenchmarkMainTableRows", "\n".join(main_rows_tex)))
 
-    # Supplementary Table S1 rows (all 6 rows including 27-scenario ensemble mean)
+    # Supplementary Table S1 rows (every row, including the 27-scenario ensemble mean)
     supp_order = [
         "dynasir_central",
         "dynasir_ens_mean",
+        "arima",
+        "persist_mean",
+        "persist_last",
+        "seasonal_naive",
         "naive",
         "static_sird",
-        "arima",
+        "arma_levels",
         "linear_trend",
     ]
     supp_rows_tex: list[str] = []
     for key in supp_order:
         row = by_key[key]
         supp_rows_tex.append(
-            f"{row['model']} & "
+            f"{_tex_label(row['model'])} & "
             f"{_fmt_count(row['mae_incident_cases'])} & "
             f"{_fmt_pct_cell(row['mape_incident_cases'])} & "
             f"{_fmt_pct_cell(row['smape_incident_cases'])} & "
@@ -182,6 +249,9 @@ def render_benchmark_latex(
     lines.append(_cmd("BenchmarkSuppSummaryRows", "\n".join(supp_rows_tex)))
 
     # Supplementary Table S7 date-matched incident predictions (12 rows: Cases and Deaths)
+    # Columns: date, raw, observed, central, ensemble mean, ARIMA (log, d=1), 7-day mean
+    # persistence, last-observed persistence, seasonal naive, naive, Static SIRD,
+    # ARMA on levels (legacy), linear trend.
     cases_rows_tex: list[str] = []
     deaths_rows_tex: list[str] = []
     for _, row in date_matched_df.iterrows():
@@ -191,9 +261,13 @@ def render_benchmark_latex(
             f"{_fmt_dec1(row['obs_inc_cases'])} & "
             f"{_fmt_dec1(row['dynasir_central_inc_cases'])} & "
             f"{_fmt_dec1(row['dynasir_ens_mean_inc_cases'])} & "
+            f"{_fmt_dec1(row['arima_inc_cases'])} & "
+            f"{_fmt_dec1(row['persist_mean_inc_cases'])} & "
+            f"{_fmt_int(row['persist_last_inc_cases'])} & "
+            f"{_fmt_int(row['seasonal_naive_inc_cases'])} & "
             f"{_fmt_int(row['naive_inc_cases'])} & "
             f"{_fmt_dec1(row['static_sird_inc_cases'])} & "
-            f"{_fmt_dec1(row['arima_inc_cases'])} & "
+            f"{_fmt_dec1(row['arma_levels_inc_cases'])} & "
             f"{_fmt_int(row['linear_trend_inc_cases'])} \\\\"
         )
         deaths_rows_tex.append(
@@ -202,9 +276,13 @@ def render_benchmark_latex(
             f"{_fmt_dec1(row['obs_inc_deaths'])} & "
             f"{_fmt_dec1(row['dynasir_central_inc_deaths'])} & "
             f"{_fmt_dec1(row['dynasir_ens_mean_inc_deaths'])} & "
+            f"{_fmt_dec1(row['arima_inc_deaths'])} & "
+            f"{_fmt_dec1(row['persist_mean_inc_deaths'])} & "
+            f"{_fmt_int(row['persist_last_inc_deaths'])} & "
+            f"{_fmt_int(row['seasonal_naive_inc_deaths'])} & "
             f"{_fmt_int(row['naive_inc_deaths'])} & "
             f"{_fmt_dec1(row['static_sird_inc_deaths'])} & "
-            f"{_fmt_dec1(row['arima_inc_deaths'])} & "
+            f"{_fmt_dec1(row['arma_levels_inc_deaths'])} & "
             f"{_fmt_dec1(row['linear_trend_inc_deaths'])} \\\\"
         )
     lines.append(_cmd("BenchmarkDateMatchedCasesRows", "\n".join(cases_rows_tex)))

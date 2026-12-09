@@ -1,4 +1,4 @@
-"""Offline regression, inference, and causality tests for the rolling-origin harness (#10).
+"""Offline regression, inference, and causality tests for the rolling-origin harness (#10, #11).
 
 The causality tests pass *untruncated* frames to the production entry points
 (``forecast_all_models`` and ``run_validation_grid``), so they fail if any step
@@ -45,16 +45,22 @@ from rolling_origin_benchmark import (  # noqa: E402
     bartlett_bandwidth,
     bartlett_dm_sensitivity,
     build_origins,
+    comparisons_for,
     compute_diagnostics,
     compute_paired_tests,
     default_block_length,
+    constant_rates_from_stage1,
     fit_best_arima_logdiff,
     forecast_all_models,
+    forecast_constant_rates_from_stage1,
     forecast_var_from_stage1,
     hln_dm_test,
     holm_adjust,
+    incidence_persistence_forecasts,
+    model_keys_for,
     moving_block_bootstrap_ci,
     perturb_post_origin,
+    primary_family_size,
     reconstruct_stage1_custom,
     render_rolling_origin_latex,
     run_validation_grid,
@@ -211,7 +217,9 @@ def test_split_boundaries_and_zero_val_test_overlap() -> None:
         assert len(sub_orig) == exp["n_test"]
         assert sub_orig["t_stop"].iloc[0] == exp["first_test_origin"]
         assert sub_orig["t_stop"].iloc[-1] == exp["last_test_origin"]
-        assert len(orig_df[orig_df["cadence"] == cad_id]) == exp["n_test"] * 2 * len(MODEL_SPECS)
+        cad_rows = orig_df[orig_df["cadence"] == cad_id]
+        assert len(cad_rows) == exp["n_test"] * 2 * len(model_keys_for(spec))
+        assert set(cad_rows["model_key"]) == set(model_keys_for(spec))
 
     # The weekly held-out targets are 66 complete weeks, i.e. 462 days (not 464).
     spec, raw_df, _, test_origins = _load("weekly_2020_2026")
@@ -277,12 +285,30 @@ def test_summary_paired_diagnostics_and_latex_match_per_origin_csv() -> None:
 
 
 def test_primary_family_definition_and_holm_adjustment() -> None:
-    """The Holm family is the 36 designated tests and is adjusted correctly."""
+    """The Holm family is the 74 designated tests and is adjusted correctly.
+
+    Six comparisons from Issue #10 on three panels and two outcomes (36 tests)
+    plus seven from Issue #11 (38 tests: the seasonal naive forecast exists on
+    the daily cadence only), adjusted together.
+    """
     pair_df = _read_csv(PAIRED_CSV_PATH)
     prim = pair_df[pair_df["is_primary"].astype(bool)]
-    assert len(prim) == len(PRIMARY_COMPARISONS) * len(PRIMARY_PANELS) * len(PRIMARY_METRICS) == 36
+    assert len(rob.ROLLING_PRIMARY_COMPARISONS) == 6
+    assert len(rob.ABLATION_PRIMARY_COMPARISONS) == 7
+    assert PRIMARY_COMPARISONS == rob.ROLLING_PRIMARY_COMPARISONS + rob.ABLATION_PRIMARY_COMPARISONS
+    assert len(prim) == primary_family_size() == 74
+    assert len(PRIMARY_METRICS) == 2
     assert set(zip(prim["cadence"], prim["target_type"])) == set(PRIMARY_PANELS)
     assert set(zip(prim["ref_model"], prim["comp_model"])) == set(PRIMARY_COMPARISONS)
+    seasonal = prim[prim["comp_model"] == "seasonal_naive"]
+    assert len(seasonal) == 2 and set(seasonal["cadence"]) == {"daily_verified"}
+    # Issue #11 comparisons: every persistence baseline and both ablation modes
+    # against the tuned model, and both ablation modes against Static SIRD.
+    new_pairs = set(rob.ABLATION_PRIMARY_COMPARISONS)
+    assert {c for r, c in new_pairs if r == "dynasir_stick_tuned"} == (
+        set(rob.PERSISTENCE_MODELS) | set(rob.CONST_RATE_MODES)
+    )
+    assert {r for r, c in new_pairs if c == "static_sird"} == set(rob.CONST_RATE_MODES)
     assert np.allclose(prim["dm_p_holm"], holm_adjust(prim["dm_p"].to_numpy()), rtol=1e-12)
     assert (prim["dm_p_holm"] >= prim["dm_p"] - 1e-15).all()
     # No comparison with cumulative persistence (sMAPE is 200% by construction).
@@ -393,9 +419,10 @@ def test_all_models_invariant_to_post_origin_perturbation(cad_id: str) -> None:
     """Every model, through the production entry point, ignores post-origin data.
 
     The full original and the full 10x-perturbed frames are passed untruncated.
-    All nine models are checked at the first held-out origin; the four DynaSIR
-    configurations (default and validation-tuned windows and lags) are checked
-    at four further origins spread over the held-out span.
+    Every model of the cadence is checked at the first held-out origin; the
+    four DynaSIR configurations (default and validation-tuned windows and lags)
+    and the two constant-rate ablations are checked at four further origins
+    spread over the held-out span.
     """
     spec, raw_df, _, test_origins = _load(cad_id)
     best = _committed_best_params(cad_id)
@@ -403,14 +430,15 @@ def test_all_models_invariant_to_post_origin_perturbation(cad_id: str) -> None:
     checked = assert_post_origin_invariance(
         spec, raw_df, test_origins[0], best_params=best, include_baselines=True
     )
-    assert set(checked) == {k for k, _ in MODEL_SPECS}
+    assert set(checked) == set(model_keys_for(spec))
+    assert set(rob.PERSISTENCE_MODELS) & set(checked) and set(rob.CONST_RATE_MODES) <= set(checked)
 
     n = len(test_origins)
     for idx in (n // 4, n // 2, (3 * n) // 4, n - 1):
         checked = assert_post_origin_invariance(
             spec, raw_df, test_origins[idx], best_params=best, include_baselines=False
         )
-        assert set(checked) == set(rob.DYNASIR_VARIANTS)
+        assert set(checked) == set(rob.DYNASIR_VARIANTS) | set(rob.CONST_RATE_MODES)
 
 
 @pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
@@ -560,6 +588,162 @@ def test_reference_arima_differences_log_incidence() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Incidence-persistence baselines and constant-rate ablation (#11)
+# ---------------------------------------------------------------------------
+
+
+def test_incidence_persistence_closed_forms() -> None:
+    """Last-observed, trailing-mean, and seasonal naive forecasts on a known series."""
+    x = np.arange(1.0, 22.0)  # 1..21
+    out = incidence_persistence_forecasts(x, steps=14, mean_steps=7, season_steps=7)
+    assert set(out) == {"persist_last", "persist_mean", "seasonal_naive"}
+    assert np.array_equal(out["persist_last"], np.full(14, 21.0))
+    assert np.array_equal(out["persist_mean"], np.full(14, 18.0))  # mean(15..21)
+    # Step h repeats the observation one season (or two) earlier on the same weekday.
+    assert np.array_equal(out["seasonal_naive"], np.tile(np.arange(15.0, 22.0), 2))
+
+    # Weekly cadence: no within-series season, four-step trailing mean.
+    out_w = incidence_persistence_forecasts(x, steps=4, mean_steps=4, season_steps=0)
+    assert set(out_w) == {"persist_last", "persist_mean"}
+    assert np.array_equal(out_w["persist_mean"], np.full(4, 19.5))
+
+    # Negative revisions and non-finite values never yield negative incidence.
+    y = np.array([5.0, 3.0, np.nan, -40.0, 2.0, 1.0, -8.0])
+    out_n = incidence_persistence_forecasts(y, steps=9, mean_steps=7, season_steps=7)
+    for arr in out_n.values():
+        assert arr.shape == (9,) and np.isfinite(arr).all() and (arr >= 0.0).all()
+    assert np.array_equal(out_n["persist_last"], np.zeros(9))
+    assert np.array_equal(out_n["persist_mean"], np.zeros(9))  # mean is negative, clipped
+    assert np.array_equal(out_n["seasonal_naive"][:7], [5.0, 3.0, 0.0, 0.0, 2.0, 1.0, 0.0])
+
+    with pytest.raises(RuntimeError):
+        incidence_persistence_forecasts(np.ones(3), steps=4, mean_steps=7, season_steps=7)
+
+
+def test_model_availability_by_cadence() -> None:
+    """The seasonal naive forecast is daily-only; everything else runs on both cadences."""
+    all_keys = [k for k, _ in MODEL_SPECS]
+    daily = CADENCE_CONFIGS["daily_verified"]
+    weekly = CADENCE_CONFIGS["weekly_2020_2026"]
+    assert model_keys_for(daily) == all_keys
+    assert model_keys_for(weekly) == [k for k in all_keys if k != "seasonal_naive"]
+    assert (daily.recent_mean_steps, daily.season_steps) == (7, 7)
+    assert (weekly.recent_mean_steps, weekly.season_steps) == (4, 0)
+    assert ("dynasir_stick_tuned", "seasonal_naive") in comparisons_for(daily)
+    assert ("dynasir_stick_tuned", "seasonal_naive") not in comparisons_for(weekly)
+    assert len(comparisons_for(daily)) == len(comparisons_for(weekly)) + 1 == len(rob.PAIRED_COMPARISONS)
+
+
+@pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
+def test_persistence_baselines_use_raw_increments_up_to_the_origin(cad_id: str) -> None:
+    """Production persistence forecasts equal independently computed raw statistics."""
+    spec, raw_df, _, test_origins = _load(cad_id)
+    best = _committed_best_params(cad_id)
+    orig_df = _read_csv(ORIGIN_CSV_PATH)
+    t0 = test_origins[len(test_origins) // 3]
+    preds = forecast_all_models(raw_df, t0, spec, best, include_baselines=True)
+    loc = int(raw_df.index.get_loc(t0))
+    m = spec.recent_mean_steps
+    obs_c, obs_d = rob._smoothed_targets_at(spec, raw_df, t0)
+    for col, pos, obs in (("C", 2, obs_c), ("D", 3, obs_d)):
+        cum = raw_df[col].to_numpy(dtype=float)
+        inc = np.diff(cum[: loc + 1])  # raw increments at or before t0
+        assert np.allclose(preds["persist_last"][pos], max(inc[-1], 0.0), rtol=0, atol=1e-9)
+        assert np.allclose(preds["persist_mean"][pos], max(inc[-m:].mean(), 0.0), rtol=1e-12)
+        # The trailing mean is a difference of cumulative counts m steps apart.
+        assert np.isclose(preds["persist_mean"][pos][0], max((cum[loc] - cum[loc - m]) / m, 0.0), rtol=1e-9)
+        if spec.season_steps >= 2:
+            s_len = spec.season_steps
+            expected = np.maximum([inc[-s_len + (h % s_len)] for h in range(spec.horizon)], 0.0)
+            assert np.allclose(preds["seasonal_naive"][pos], expected, rtol=0, atol=1e-9)
+        else:
+            assert "seasonal_naive" not in preds
+    if spec.freq == "D":
+        # With m = w_ref the trailing mean is the last causally smoothed increment.
+        assert spec.recent_mean_steps == spec.w_ref
+        df_ref = rob.preprocess_data(raw_df, window=spec.w_ref, frequency=spec.freq)
+        for col, pos in (("C", 2), ("D", 3)):
+            last_smooth = float(df_ref[col].loc[t0] - df_ref[col].shift(1).loc[t0])
+            assert np.isclose(preds["persist_mean"][pos][0], last_smooth, rtol=1e-6)
+
+    # Agreement with the committed per-origin CSV.
+    for mkey in ("persist_last", "persist_mean"):
+        row = orig_df[
+            (orig_df["cadence"] == cad_id)
+            & (orig_df["target_type"] == "smooth")
+            & (orig_df["model_key"] == mkey)
+            & (orig_df["t_stop"] == t0.strftime("%Y-%m-%d"))
+        ].iloc[0]
+        assert np.isclose(_compute_metrics(obs_c, preds[mkey][2])["smape"], float(row["smape_cases"]), rtol=1e-9)
+        assert np.isclose(_compute_metrics(obs_d, preds[mkey][3])["mae"], float(row["mae_deaths"]), rtol=1e-9)
+
+
+@pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
+def test_constant_rate_ablation_differs_from_the_var_model_only_in_stage2(cad_id: str) -> None:
+    """Same Stage 1, origin state, and integrator; rates held constant instead of forecast."""
+    spec, raw_df, _, test_origins = _load(cad_id)
+    best = _committed_best_params(cad_id)
+    orig_df = _read_csv(ORIGIN_CSV_PATH)
+    variant = rob.CONST_RATE_VARIANT
+    w_tuned, ml_tuned = best[variant]
+    t0 = test_origins[len(test_origins) // 2]
+    raw_tr = truncate_raw(raw_df, t0)
+    df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, variant, w_tuned)
+
+    # Rates: last estimate, and the trailing mean on the natural (admissible) scale.
+    a_all, b_all, g_all = rob._invert_forecast_levels(
+        {"point": fit_df}, "point", "point", "point", variant
+    )
+    m = spec.recent_mean_steps
+    last = constant_rates_from_stage1(fit_df, variant, "last", m)
+    mean = constant_rates_from_stage1(fit_df, variant, "mean", m)
+    assert np.allclose(last, (a_all[-1], b_all[-1], g_all[-1]), rtol=1e-12)
+    assert np.allclose(mean, (a_all[-m:].mean(), b_all[-m:].mean(), g_all[-m:].mean()), rtol=1e-12)
+    for a_c, b_c, g_c in (last, mean):
+        assert a_c > 0.0 and b_c > 0.0 and g_c > 0.0 and b_c + g_c < 1.0
+    with pytest.raises(ValueError):
+        constant_rates_from_stage1(fit_df, variant, "median", m)
+
+    # The production entry point uses exactly this Stage 1 (tuned window).
+    preds = forecast_all_models(raw_df, t0, spec, best, include_baselines=False)
+    for mkey, mode in rob.CONST_RATE_MODES.items():
+        direct = forecast_constant_rates_from_stage1(df_tr, fit_df, spec, variant, mode)
+        for got, exp in zip(preds[mkey][:4], direct[:4]):
+            assert np.array_equal(got, exp), mkey
+        assert np.isfinite(direct[2]).all() and (direct[2] >= 0.0).all()
+        assert np.isfinite(direct[3]).all() and (direct[3] >= 0.0).all()
+    assert not np.array_equal(preds["dynasir_const_last"][2], preds["dynasir_stick_tuned"][2])
+
+    # Switching Stage 2 off in the VAR model (all latent columns constant at
+    # their last value) reproduces the last-rate ablation exactly.
+    frozen = fit_df.copy()
+    for col in frozen.columns:
+        frozen[col] = float(fit_df[col].iloc[-1])
+    var_off = forecast_var_from_stage1(df_tr, frozen, spec, variant, ml_tuned)
+    assert var_off[4]["var_path"] == "constant"
+    for got, exp in zip(var_off[:4], preds["dynasir_const_last"][:4]):
+        assert np.allclose(got, exp, rtol=1e-12, atol=1e-9)
+
+    # Agreement with the committed per-origin CSV.
+    obs_c, obs_d = rob._smoothed_targets_at(spec, raw_df, t0)
+    for mkey in rob.CONST_RATE_MODES:
+        row = orig_df[
+            (orig_df["cadence"] == cad_id)
+            & (orig_df["target_type"] == "smooth")
+            & (orig_df["model_key"] == mkey)
+            & (orig_df["t_stop"] == t0.strftime("%Y-%m-%d"))
+        ].iloc[0]
+        assert np.isclose(
+            _compute_metrics(obs_c, preds[mkey][2])["smape"], float(row["smape_cases"]),
+            rtol=PARITY_REL_TOL, atol=1e-9,
+        )
+        assert np.isclose(
+            _compute_metrics(obs_d, preds[mkey][3])["smape"], float(row["smape_deaths"]),
+            rtol=PARITY_REL_TOL, atol=1e-9,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Manuscript wiring
 # ---------------------------------------------------------------------------
 
@@ -578,12 +762,25 @@ def test_manuscript_and_si_wiring_and_claims_discipline() -> None:
         "Supplementary Table S10",
         "Supplementary Table S11",
         "Supplementary Table S12",
+        "Supplementary Table S13",
         "Supplementary Fig. S9",
         "rolling_origin_benchmark.py",
         "rolling_origin_evaluation.png",
         r"\RollingOriginPairedTestsRows",
+        r"\RollingOriginAblationPairedTestsRows",
     ):
         assert needle in si_tex, needle
+    # Issue #11: the persistence baselines and the constant-rate ablation are reported
+    # in the main text, with the size of the multiplicity family taken from the macros.
+    for needle in (
+        r"\RollPrimaryFamilySize",
+        r"\RollPrimaryPersistTests",
+        r"\RollPrimaryAblationTests",
+        r"\RollPrimaryStageOneTests",
+        "Incidence Persistence",
+        "Constant-rate ablation",
+    ):
+        assert needle in article_tex, needle
 
     # Every rolling-origin macro used in the sources is defined by the generator.
     import re
@@ -609,6 +806,10 @@ def test_manuscript_and_si_wiring_and_claims_discipline() -> None:
         "all tested extrapolative comparators",
         "enables accurate",
         "Naive Persistence, and Linear Trend on both outcomes",
+        "No comparator carries recent raw incidence forward",
+        "no comparator carries recent raw incidence forward",
+        "No comparator carries recent incidence forward",
+        "leak-free",
     ):
         assert stale not in rolling_text, stale
         assert stale not in si_tex, stale

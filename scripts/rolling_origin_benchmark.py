@@ -1,4 +1,4 @@
-"""Leak-free dual-cadence rolling-origin evaluation harness (#10).
+"""Causal dual-cadence rolling-origin evaluation harness (#10, #11).
 
 Implements expanding-window rolling-origin validation and out-of-sample testing
 across the full held-out spans of both clean frozen OWID_WRL cadences:
@@ -30,6 +30,16 @@ Harvey-Leybourne-Newbold modified Diebold-Mariano tests (rectangular kernel
 truncated at the overlap order, Holm-adjusted within the primary family),
 moving-block bootstrap 95% confidence intervals, and descriptive two-sided
 Wilcoxon signed-rank statistics.
+
+Issue #11 adds, on the same origins and targets:
+- Incidence-persistence baselines computed from raw increments at or before
+  t_0: last observed increment, trailing mean (7 days / 4 weeks), and, on the
+  daily cadence, the 7-day seasonal naive forecast.
+- A constant-rate DynaSIR ablation: Stage 1 rates of the validation-tuned
+  stick-breaking configuration held constant over the horizon (last estimated
+  rates, or their trailing mean over 7 days / 4 weeks) with no Stage 2 VAR.
+  Against the VAR model it isolates Stage 2; against Static SIRD it isolates
+  Stage 1 rate tracking.
 
 Outputs:
 - paper/companion_figures/rolling_origin/rolling_origin_validation_grid.csv
@@ -92,9 +102,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from benchmark_static_vs_dynamic import (  # noqa: E402
+    ARIMA_LOGDIFF_MAX_ORDER,
     _backward_increments,
     _compute_metrics,
     _fit_best_arima_incidence,
+    fit_best_arima_logdiff,
+    incidence_persistence_forecasts,
     simulate_static_sird,
 )
 from frozen_owid_loader import SUBMITTED_END_DATE, load_frozen_owid  # noqa: E402
@@ -109,8 +122,6 @@ from rate_constraints_ablation import (  # noqa: E402
     simulate_sird_guarded,
 )
 from scipy.optimize import differential_evolution  # noqa: E402
-
-from statsmodels.tsa.arima.model import ARIMA  # noqa: E402
 
 try:
     from dynasir import DataContainer, Model
@@ -160,6 +171,8 @@ class CadenceSpec:
     max_lag_grid: tuple[int, ...]
     label: str
     horizon_unit: str
+    recent_mean_steps: int
+    season_steps: int
 
 
 CADENCE_CONFIGS: dict[str, CadenceSpec] = {
@@ -180,6 +193,8 @@ CADENCE_CONFIGS: dict[str, CadenceSpec] = {
         max_lag_grid=(1, 2, 3, 6, 12),
         label="Verified Daily (pre-PHEIC)",
         horizon_unit="d",
+        recent_mean_steps=7,
+        season_steps=7,
     ),
     "weekly_2020_2026": CadenceSpec(
         cadence_id="weekly_2020_2026",
@@ -198,6 +213,8 @@ CADENCE_CONFIGS: dict[str, CadenceSpec] = {
         max_lag_grid=(1, 2, 3, 4, 6),
         label="Native Weekly (W-SUN)",
         horizon_unit="w",
+        recent_mean_steps=4,
+        season_steps=0,
     ),
 }
 
@@ -207,8 +224,13 @@ MODEL_SPECS: list[tuple[str, str]] = [
     ("dynasir_stick_tuned", "Dynamic SIRD (stick-break, val-tuned)"),
     ("dynasir_stock_default", "Dynamic SIRD (stock v1.0.0, default)"),
     ("dynasir_stock_tuned", "Dynamic SIRD (stock v1.0.0, val-tuned)"),
+    ("dynasir_const_last", "Constant-rate DynaSIR (last rates, no VAR)"),
+    ("dynasir_const_mean", "Constant-rate DynaSIR (trailing-mean rates, no VAR)"),
     ("arima", "ARIMA Incidence (log, d=1)"),
     ("arma_levels", "ARMA on Levels (Table 1 specification)"),
+    ("persist_last", "Incidence Persistence (last observed)"),
+    ("persist_mean", "Incidence Persistence (trailing mean)"),
+    ("seasonal_naive", "Seasonal Naive Incidence (7-day)"),
     ("static_sird", "Static SIRD"),
     ("naive", "Cumulative Persistence (zero incidence)"),
     ("linear_trend", "Linear Trend"),
@@ -221,12 +243,42 @@ MODEL_TEX_LABELS: dict[str, str] = {
     "dynasir_stick_tuned": r"Dynamic SIRD (stick-break, val-tuned)",
     "dynasir_stock_default": r"Dynamic SIRD (stock \texttt{v1.0.0}, default)",
     "dynasir_stock_tuned": r"Dynamic SIRD (stock \texttt{v1.0.0}, val-tuned)",
+    "dynasir_const_last": r"Constant-rate DynaSIR (last rates, no VAR)",
+    "dynasir_const_mean": r"Constant-rate DynaSIR (trailing-mean rates, no VAR)",
     "arima": r"ARIMA Incidence ($\log$, $d=1$)",
     "arma_levels": r"ARMA on Levels (Table~1 specification)",
+    "persist_last": r"Incidence Persistence (last observed)",
+    "persist_mean": r"Incidence Persistence (trailing mean)",
+    "seasonal_naive": r"Seasonal Naive Incidence (7-day)",
     "static_sird": r"Static SIRD",
     "naive": r"Cumulative Persistence (zero incidence)",
     "linear_trend": r"Linear Trend",
 }
+
+# Constant-rate ablation of the validation-tuned stick-breaking configuration.
+CONST_RATE_MODES: dict[str, str] = {
+    "dynasir_const_last": "last",
+    "dynasir_const_mean": "mean",
+}
+CONST_RATE_VARIANT = "stickbreaking_log_alpha"
+
+# Baselines that carry recent raw incidence forward (Issue #11).
+PERSISTENCE_MODELS: tuple[str, ...] = ("persist_last", "persist_mean", "seasonal_naive")
+
+
+def model_keys_for(spec: "CadenceSpec") -> list[str]:
+    """Model keys evaluated on a cadence, in ``MODEL_SPECS`` order.
+
+    The seasonal naive forecast needs a within-series season
+    (``spec.season_steps >= 2``); on the weekly cadence it would coincide with
+    last-observed persistence and is therefore not evaluated.
+    """
+    return [
+        key
+        for key, _ in MODEL_SPECS
+        if key != "seasonal_naive" or int(spec.season_steps) >= 2
+    ]
+
 
 TARGET_TEX_LABELS: dict[str, str] = {
     "smooth": "Smoothed",
@@ -447,22 +499,9 @@ def forecast_var_from_stage1(
         lvl_map = {"point": pt_df, "lower": pt_df, "upper": pt_df}
 
     a_pt, b_pt, g_pt = _invert_forecast_levels(lvl_map, "point", "point", "point", variant)
-    guard = variant != "stock_indep_logit"
-    _, i_pt, r_pt, d_pt = simulate_sird_guarded(
-        float(row0["S"]),
-        float(row0["I"]),
-        float(row0["R"]),
-        float(row0["D"]),
-        float(row0["N"]),
-        a_pt,
-        b_pt,
-        g_pt,
-        mixing_mode="active_pool",
-        guard_nonneg=guard,
+    c_pt, d_pt, pred_inc_c, pred_inc_d = _integrate_rates_from_origin(
+        row0, a_pt, b_pt, g_pt, variant
     )
-    c_pt = i_pt + r_pt + d_pt
-    pred_inc_c = _backward_increments(c_pt, float(row0["C"]))
-    pred_inc_d = _backward_increments(d_pt, float(row0["D"]))
     info: dict[str, object] = {
         "selected_lag": int(selected_lag),
         "lag_bound": int(eff_max_lag),
@@ -471,46 +510,96 @@ def forecast_var_from_stage1(
     return c_pt, d_pt, pred_inc_c, pred_inc_d, info
 
 
-ARIMA_LOGDIFF_MAX_ORDER = 3
+def _integrate_rates_from_origin(
+    row0: pd.Series,
+    a_seq: np.ndarray,
+    b_seq: np.ndarray,
+    g_seq: np.ndarray,
+    variant: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Integrate the discrete SIRD system forward from the origin-row state.
 
-
-def fit_best_arima_logdiff(increments: np.ndarray):
-    """AIC-select ARIMA(p,1,q), p,q <= 3, on log1p of non-negative incidence.
-
-    Epidemic incidence is non-stationary in level and multiplicative in scale, so
-    the reference ARIMA comparator differences the log series once. (The legacy
-    ARMA(p,0,q)-with-constant on untransformed levels, kept as ``arma_levels``
-    for continuity with Table 1, reverts to the full-history sample mean.)
-    Preference is given to fits whose likelihood optimizer reports convergence;
-    returns (fit, order, aic, n_nonconverged_candidates).
+    Input: the Stage 1 state at t_0 (S, I, R, D, N, C) and rate paths
+    alpha, beta, gamma of length H. Output: cumulative C and D paths and their
+    incident increments for steps 1..H.
     """
-    y = np.log1p(np.maximum(np.asarray(increments, dtype=float).reshape(-1), 0.0))
-    y = y[np.isfinite(y)]
-    if len(y) < 10:
-        raise RuntimeError("not enough finite increments for ARIMA fitting")
+    _, i_pt, r_pt, d_pt = simulate_sird_guarded(
+        float(row0["S"]),
+        float(row0["I"]),
+        float(row0["R"]),
+        float(row0["D"]),
+        float(row0["N"]),
+        a_seq,
+        b_seq,
+        g_seq,
+        mixing_mode="active_pool",
+        guard_nonneg=variant != "stock_indep_logit",
+    )
+    c_pt = i_pt + r_pt + d_pt
+    pred_inc_c = _backward_increments(c_pt, float(row0["C"]))
+    pred_inc_d = _backward_increments(d_pt, float(row0["D"]))
+    return c_pt, d_pt, pred_inc_c, pred_inc_d
 
-    best: tuple[bool, float, object, tuple[int, int, int]] | None = None
-    n_nonconverged = 0
-    for p_ord in range(ARIMA_LOGDIFF_MAX_ORDER + 1):
-        for q_ord in range(ARIMA_LOGDIFF_MAX_ORDER + 1):
-            order = (p_ord, 1, q_ord)
-            try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    fit = ARIMA(y, order=order).fit()
-            except Exception:
-                continue
-            if not np.isfinite(fit.aic):
-                continue
-            converged = bool(getattr(fit, "mle_retvals", {}).get("converged", True))
-            if not converged:
-                n_nonconverged += 1
-            cand = (converged, float(fit.aic), fit, order)
-            if best is None or (cand[0], -cand[1]) > (best[0], -best[1]):
-                best = cand
-    if best is None:
-        raise RuntimeError("all ARIMA(p,1,q) orders failed")
-    return best[2], best[3], best[1], n_nonconverged
+
+def constant_rates_from_stage1(
+    fit_df: pd.DataFrame,
+    variant: str,
+    mode: str,
+    mean_steps: int,
+) -> tuple[float, float, float]:
+    """Constant (alpha, beta, gamma) for the no-VAR ablation.
+
+    ``fit_df`` holds the latent Stage 1 rates up to t_0 - 1 (the rate at t_0
+    needs the observation at t_0 + 1 and is excluded upstream). ``mode="last"``
+    returns the last estimated rates; ``mode="mean"`` returns the arithmetic
+    mean of the last ``mean_steps`` rates, taken on the natural rate scale so
+    that beta + gamma stays admissible (a mean of admissible pairs is
+    admissible).
+    """
+    if mode not in {"last", "mean"}:
+        raise ValueError(f"Unsupported constant-rate mode: {mode}")
+    n_tail = 1 if mode == "last" else int(mean_steps)
+    if n_tail < 1 or len(fit_df) < n_tail:
+        raise RuntimeError(
+            f"Constant-rate ablation needs {n_tail} latent rows, found {len(fit_df)}"
+        )
+    tail = fit_df.iloc[-n_tail:]
+    a_arr, b_arr, g_arr = _invert_forecast_levels(
+        {"point": tail}, "point", "point", "point", variant
+    )
+    rates = (float(np.mean(a_arr)), float(np.mean(b_arr)), float(np.mean(g_arr)))
+    if not all(np.isfinite(v) for v in rates):
+        raise RuntimeError(f"Non-finite constant rates: {rates}")
+    return rates
+
+
+def forecast_constant_rates_from_stage1(
+    df_tr: pd.DataFrame,
+    fit_df: pd.DataFrame,
+    spec: CadenceSpec,
+    variant: str,
+    mode: str,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, object]]:
+    """Constant-rate DynaSIR ablation: Stage 1 rates held over the horizon, no VAR.
+
+    Uses the same Stage 1 reconstruction, origin state, and SIRD integrator as
+    ``forecast_var_from_stage1``; only the Stage 2 rate forecast is replaced by
+    a constant.
+    """
+    t0 = df_tr.index[-1]
+    row0 = df_tr.loc[t0]
+    if variant != "stock_indep_logit" and not float(row0["I"]) > 0.0:
+        raise RuntimeError(f"Degenerate forecast origin at {t0}: I(t0) = {row0['I']}")
+    a_c, b_c, g_c = constant_rates_from_stage1(fit_df, variant, mode, spec.recent_mean_steps)
+    steps = spec.horizon
+    c_pt, d_pt, pred_inc_c, pred_inc_d = _integrate_rates_from_origin(
+        row0,
+        np.full(steps, a_c, dtype=float),
+        np.full(steps, b_c, dtype=float),
+        np.full(steps, g_c, dtype=float),
+        variant,
+    )
+    return c_pt, d_pt, pred_inc_c, pred_inc_d, {}
 
 
 def forecast_baselines_origin(
@@ -521,9 +610,9 @@ def forecast_baselines_origin(
 
     Static SIRD and Linear Trend are full-history constant-parameter fits; the
     cumulative-persistence row predicts zero incidence (sMAPE 200% by
-    construction). No comparator here carries recent raw incidence forward
-    (incidence-persistence baselines are scoped to Issue #11); the reference
-    ARIMA nests a driftless random walk on smoothed log incidence.
+    construction). The incidence-persistence baselines (Issue #11) carry
+    recent raw increments forward; the reference ARIMA nests a driftless
+    random walk on smoothed log incidence.
     """
     dc_tr = DataContainer(raw_train_df, window=spec.w_ref)
     fit_ref = dc_tr.data[["C", "D", "I", "R", "N"]].dropna()
@@ -543,6 +632,24 @@ def forecast_baselines_origin(
         _backward_increments(d_naive, d_anchor),
         {},
     )
+
+    # 1b. Incidence persistence on raw increments observed at or before t_0.
+    raw_inc_c = raw_train_df["C"].astype(float).diff().to_numpy()[1:]
+    raw_inc_d = raw_train_df["D"].astype(float).diff().to_numpy()[1:]
+    pers_c = incidence_persistence_forecasts(
+        raw_inc_c, steps, spec.recent_mean_steps, spec.season_steps
+    )
+    pers_d = incidence_persistence_forecasts(
+        raw_inc_d, steps, spec.recent_mean_steps, spec.season_steps
+    )
+    for pkey in pers_c:
+        out[pkey] = (
+            c_anchor + np.cumsum(pers_c[pkey]),
+            d_anchor + np.cumsum(pers_d[pkey]),
+            pers_c[pkey].copy(),
+            pers_d[pkey].copy(),
+            {},
+        )
 
     # 2. Endpoint-anchored OLS linear trend
     x_tr = np.arange(len(fit_ref), dtype=float)
@@ -687,7 +794,9 @@ def forecast_all_models(
 
     ``raw_df`` may extend beyond ``t0``; the only access to it is through
     ``truncate_raw``. With ``best_params=None`` only the default DynaSIR
-    configurations are run (used before validation has selected anything).
+    configurations are run (used before validation has selected anything);
+    the validation-tuned configurations and the constant-rate ablation, which
+    reuses the tuned stick-breaking Stage 1 window, need ``best_params``.
     """
     raw_tr = truncate_raw(raw_df, t0)
     configs: list[tuple[str, str, int, int]] = [
@@ -710,6 +819,15 @@ def forecast_all_models(
             stage1_cache[cache_key] = reconstruct_stage1_custom(raw_tr, spec, variant, int(win))
         df_tr, fit_df = stage1_cache[cache_key]
         preds[model_key] = forecast_var_from_stage1(df_tr, fit_df, spec, variant, int(ml))
+
+    if best_params is not None:
+        # No-VAR ablation on the Stage 1 reconstruction of the tuned stick-breaking model.
+        w_const = int(best_params[CONST_RATE_VARIANT][0])
+        df_tr, fit_df = stage1_cache[(CONST_RATE_VARIANT, w_const)]
+        for model_key, mode in CONST_RATE_MODES.items():
+            preds[model_key] = forecast_constant_rates_from_stage1(
+                df_tr, fit_df, spec, CONST_RATE_VARIANT, mode
+            )
 
     if include_baselines:
         preds.update(forecast_baselines_origin(raw_tr, spec))
@@ -934,7 +1052,7 @@ def _evaluate_single_test_origin(task: tuple[object, ...]) -> tuple[list[dict], 
         "raw": (obs_raw_c, obs_raw_d),
     }
 
-    for model_key, _ in MODEL_SPECS:
+    for model_key in model_keys_for(spec):
         c_pt, d_pt, pred_c, pred_d, info = preds[model_key]
         for target_type, (oc, od) in target_map.items():
             mc = _compute_metrics(oc, pred_c)
@@ -1339,19 +1457,54 @@ PAIRED_COMPARISONS: list[tuple[str, str]] = [
     ("dynasir_stock_default", "arima"),
     ("dynasir_stock_default", "static_sird"),
     ("dynasir_stock_default", "linear_trend"),
+    # Issue #11: incidence persistence, the no-VAR ablation (Stage 2), and
+    # constant-rate DynaSIR against Static SIRD (Stage 1).
+    ("dynasir_stick_tuned", "persist_last"),
+    ("dynasir_stick_tuned", "persist_mean"),
+    ("dynasir_stick_tuned", "seasonal_naive"),
+    ("dynasir_stick_tuned", "dynasir_const_last"),
+    ("dynasir_stick_tuned", "dynasir_const_mean"),
+    ("dynasir_const_last", "static_sird"),
+    ("dynasir_const_mean", "static_sird"),
+    ("arima", "persist_mean"),
+    ("dynasir_const_mean", "persist_mean"),
 ]
 
-# Primary family (fixed in code, not pre-registered) for Holm adjustment: the six comparisons that
-# carry the manuscript's claims, on the three Table 2 panels and both sMAPE
-# outcomes (36 tests). Everything else in the CSV is exploratory. Comparisons
-# with cumulative persistence are omitted: its sMAPE is 200% by construction.
-PRIMARY_COMPARISONS: list[tuple[str, str]] = PAIRED_COMPARISONS[:6]
+# Primary family (fixed in code, not pre-registered) for Holm adjustment: the
+# comparisons that carry the manuscript's claims, on the three Table 2 panels
+# and both sMAPE outcomes. Issue #10 contributed six comparisons (36 tests);
+# Issue #11 adds seven (38 tests, the seasonal naive forecast exists on the
+# daily cadence only), and the whole family of 74 is adjusted together.
+# Everything else in the CSV is exploratory. Comparisons with cumulative
+# persistence are omitted: its sMAPE is 200% by construction.
+ROLLING_PRIMARY_COMPARISONS: list[tuple[str, str]] = PAIRED_COMPARISONS[:6]
+ABLATION_PRIMARY_COMPARISONS: list[tuple[str, str]] = PAIRED_COMPARISONS[14:21]
+PRIMARY_COMPARISONS: list[tuple[str, str]] = (
+    ROLLING_PRIMARY_COMPARISONS + ABLATION_PRIMARY_COMPARISONS
+)
 PRIMARY_PANELS: list[tuple[str, str]] = [
     ("daily_verified", "smooth"),
     ("weekly_2020_2026", "smooth"),
     ("weekly_2020_2026", "raw"),
 ]
 PRIMARY_METRICS: tuple[str, ...] = ("smape_cases", "smape_deaths")
+
+
+def comparisons_for(
+    spec: CadenceSpec, comparisons: list[tuple[str, str]] | None = None
+) -> list[tuple[str, str]]:
+    """Comparisons whose two models are both evaluated on the cadence."""
+    available = set(model_keys_for(spec))
+    pairs = PAIRED_COMPARISONS if comparisons is None else comparisons
+    return [(r, c) for r, c in pairs if r in available and c in available]
+
+
+def primary_family_size() -> int:
+    """Number of Holm-adjusted tests implied by the code-fixed family."""
+    return sum(
+        len(comparisons_for(CADENCE_CONFIGS[cad_id], PRIMARY_COMPARISONS)) * len(PRIMARY_METRICS)
+        for cad_id, _ in PRIMARY_PANELS
+    )
 
 
 def compute_paired_tests(per_origin_df: pd.DataFrame) -> pd.DataFrame:
@@ -1379,7 +1532,7 @@ def compute_paired_tests(per_origin_df: pd.DataFrame) -> pd.DataFrame:
                 mkey: grp.sort_values("origin_idx").reset_index(drop=True)
                 for mkey, grp in sub.groupby("model_key")
             }
-            for ref_key, comp_key in PAIRED_COMPARISONS:
+            for ref_key, comp_key in comparisons_for(spec):
                 ref_df = by_model[ref_key]
                 comp_df = by_model[comp_key]
                 if not np.array_equal(
@@ -1447,6 +1600,10 @@ DIAG_MODELS: tuple[str, ...] = (
     "arima",
     "static_sird",
     "linear_trend",
+    "dynasir_const_last",
+    "dynasir_const_mean",
+    "persist_last",
+    "persist_mean",
 )
 
 
@@ -1492,7 +1649,7 @@ def compute_diagnostics(val_grid_df: pd.DataFrame, per_origin_df: pd.DataFrame) 
     add("all", "scipy_version", text=_scipy.__version__)
     add("all", "statsmodels_version", text=_statsmodels.__version__)
     add("all", "bootstrap_reps", BOOTSTRAP_REPS)
-    add("all", "primary_family_size", len(PRIMARY_COMPARISONS) * len(PRIMARY_PANELS) * len(PRIMARY_METRICS))
+    add("all", "primary_family_size", primary_family_size())
 
     for cad_id, spec in CADENCE_CONFIGS.items():
         sub = per_origin_df[
@@ -1503,6 +1660,8 @@ def compute_diagnostics(val_grid_df: pd.DataFrame, per_origin_df: pd.DataFrame) 
         add(cad_id, "bootstrap_block_len", default_block_length(n_origins))
         add(cad_id, "dm_lag_q", spec.overlap_lag_q)
         add(cad_id, "bartlett_bandwidth", bartlett_bandwidth(n_origins, spec.overlap_lag_q))
+        add(cad_id, "recent_mean_steps", spec.recent_mean_steps)
+        add(cad_id, "season_steps", spec.season_steps)
 
         dyn = sub[sub["model_key"].isin(list(DYNASIR_VARIANTS))]
         at_bound = dyn["selected_var_lag"].astype(float) == dyn["var_lag_bound"].astype(float)
@@ -1604,8 +1763,13 @@ SHORT_MODEL_LABELS: dict[str, str] = {
     "dynasir_stick_default": "Stick-break (default)",
     "dynasir_stock_default": "Stock (default)",
     "dynasir_stock_tuned": "Stock (tuned)",
+    "dynasir_const_last": "Constant rates (last)",
+    "dynasir_const_mean": "Constant rates (mean)",
     "arima": "ARIMA (log, d=1)",
     "arma_levels": "ARMA on levels",
+    "persist_last": "Persistence (last)",
+    "persist_mean": "Persistence (mean)",
+    "seasonal_naive": "Seasonal naive (7-day)",
     "static_sird": "Static SIRD",
     "naive": "Cumulative persistence",
     "linear_trend": "Linear trend",
@@ -1646,6 +1810,8 @@ def plot_rolling_origin_evaluation(
         ("arima", "#D97706", ":", "D"),
         ("static_sird", "#7C3AED", "-", "v"),
         ("linear_trend", "#DC2626", "--", "x"),
+        ("dynasir_const_mean", "#0F766E", "-", "P"),
+        ("persist_mean", "#DB2777", "-.", "h"),
     ]
 
     def _mean_curve(hz: pd.DataFrame, mkey: str) -> tuple[np.ndarray, np.ndarray]:
@@ -1677,7 +1843,7 @@ def plot_rolling_origin_evaluation(
         ax.set_yticks([2, 5, 10, 20, 50, 100, 200])
         ax.set_ylim(1.5, 210)
         ax.grid(True, which="major", alpha=0.3)
-        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), fontsize=8.5, ncol=4,
+        ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), fontsize=8.5, ncol=3,
                   frameon=False)
 
     _draw_curves(
@@ -1700,7 +1866,11 @@ def plot_rolling_origin_evaluation(
         ("dynasir_stick_default", "Stick\n(def.)"),
         ("dynasir_stock_tuned", "Stock\n(tuned)"),
         ("dynasir_stock_default", "Stock\n(def.)"),
+        ("dynasir_const_last", "Const.\n(last)"),
+        ("dynasir_const_mean", "Const.\n(mean)"),
         ("arima", "ARIMA\n(log, d=1)"),
+        ("persist_last", "Persist.\n(last)"),
+        ("persist_mean", "Persist.\n(mean)"),
         ("static_sird", "Static\nSIRD"),
         ("linear_trend", "Linear\ntrend"),
     ]
@@ -1735,7 +1905,7 @@ def plot_rolling_origin_evaluation(
 
         ref_line = ax.axhline(200.0, color="#64748B", linestyle="--", linewidth=1.1)
         ax.set_xticks(positions)
-        ax.set_xticklabels([lbl for _, lbl in box_order], fontsize=8.8)
+        ax.set_xticklabels([lbl for _, lbl in box_order], fontsize=7.8)
         ax.set_ylim(-4, 212)
         ax.set_ylabel("Origin-level incident sMAPE (%)", fontsize=10.5)
         ax.set_title(title, fontsize=11.5, fontweight="bold")
@@ -1797,9 +1967,17 @@ def _fmt_p_prose(p: float, sub: str = "") -> str:
 
 
 def _fmt_ci(lo: float, hi: float) -> str:
-    """Interval with one decimal, or two when a bound would print as 0.0."""
+    """Interval with one decimal, or two when a bound would print as 0.0.
+
+    Typeset in math mode so that negative bounds carry a minus sign, not a hyphen.
+    """
     dec = 2 if min(abs(float(lo)), abs(float(hi))) < 0.05 else 1
-    return f"[{float(lo):.{dec}f}, {float(hi):.{dec}f}]"
+    return f"$[{float(lo):.{dec}f}, {float(hi):.{dec}f}]$"
+
+
+def _fmt_signed(value: float, dec: int = 1) -> str:
+    """Signed number in math mode (a text-mode hyphen is not a minus sign)."""
+    return f"${float(value):.{dec}f}$"
 
 
 def _tex_escape(text: str) -> str:
@@ -1869,15 +2047,27 @@ def render_rolling_origin_latex(
         "dynasir_stick_tuned": "StickTuned",
         "dynasir_stock_default": "StockDef",
         "dynasir_stock_tuned": "StockTuned",
+        "dynasir_const_last": "ConstLast",
+        "dynasir_const_mean": "ConstMean",
         "arima": "Arima",
         "arma_levels": "ArmaLevels",
+        "persist_last": "PersistLast",
+        "persist_mean": "PersistMean",
+        "seasonal_naive": "SeasonalNaive",
         "static_sird": "Static",
         "naive": "Naive",
         "linear_trend": "Trend",
     }
     for cad_id, ctag in cad_tags:
+        macro(f"Roll{ctag}RecentMeanSteps", str(int(dval(cad_id, "recent_mean_steps"))))
+        if int(dval(cad_id, "season_steps")) >= 2:
+            macro(f"Roll{ctag}SeasonSteps", str(int(dval(cad_id, "season_steps"))))
+    for cad_id, ctag in cad_tags:
+        cad_models = model_keys_for(CADENCE_CONFIGS[cad_id])
         for ttype, ttag in (("smooth", "Smooth"), ("raw", "Raw")):
             for mkey, mtag in model_short_tags.items():
+                if mkey not in cad_models:
+                    continue
                 r = sum_idx.loc[(cad_id, ttype, mkey)]
                 base = f"Roll{ctag}{ttag}{mtag}"
                 for metric, mname in (
@@ -1902,6 +2092,8 @@ def render_rolling_origin_latex(
                 ("dynasir_stick_tuned", "StickTuned"),
                 ("dynasir_stock_default", "StockDef"),
                 ("arima", "Arima"),
+                ("dynasir_const_mean", "ConstMean"),
+                ("persist_mean", "PersistMean"),
             ):
                 r1 = hz_idx.loc[(cad_id, ttype, mkey, 1)]
                 rl = hz_idx.loc[(cad_id, ttype, mkey, h_last)]
@@ -1913,14 +2105,14 @@ def render_rolling_origin_latex(
     # Paired test prose macros (every comparison in the CSV, sMAPE outcomes)
     for cad_id, ctag in cad_tags:
         for ttype, ttag in (("smooth", "Smooth"), ("raw", "Raw")):
-            for ref_key, comp_key in PAIRED_COMPARISONS:
+            for ref_key, comp_key in comparisons_for(CADENCE_CONFIGS[cad_id]):
                 rtag = model_short_tags[ref_key]
                 cmtag = model_short_tags[comp_key]
                 for metric, mname in (("smape_cases", "CaseSMAPE"), ("smape_deaths", "DeathSMAPE")):
                     pr = pair_idx.loc[(cad_id, ttype, ref_key, comp_key, metric)]
                     pbase = f"Roll{ctag}{ttag}{rtag}Vs{cmtag}{mname}"
                     macro(f"{pbase}Win", f"{float(pr['win_rate_pct']):.1f}")
-                    macro(f"{pbase}Diff", f"{float(pr['mean_diff']):.1f}")
+                    macro(f"{pbase}Diff", _fmt_signed(pr["mean_diff"]))
                     macro(f"{pbase}CI", _fmt_ci(pr["ci95_lo"], pr["ci95_hi"]))
                     macro(f"{pbase}WilcoxP", _fmt_p_prose(pr["wilcoxon_p"]))
                     macro(f"{pbase}DmP", _fmt_p_prose(pr["dm_p"]))
@@ -1942,18 +2134,36 @@ def render_rolling_origin_latex(
             return f"${sym} < 0.001$"
         return f"${sym} {relation} {float(value):.3f}$"
 
+    # Groups of the primary family by the claim they carry. The differential is
+    # comparator minus reference, so a positive mean favours the reference.
     constant_comps = {"static_sird", "linear_trend"}
+    var_refs = set(DYNASIR_VARIANTS)
+    const_models = set(CONST_RATE_MODES)
+    ref_is_var = prim["ref_model"].isin(var_refs)
     groups = {
-        "Const": prim[prim["comp_model"].isin(constant_comps)],
-        "Arima": prim[prim["comp_model"] == "arima"],
-        "Family": prim[~prim["comp_model"].isin(constant_comps | {"arima"})],
+        "Const": prim[ref_is_var & prim["comp_model"].isin(constant_comps)],
+        "Arima": prim[ref_is_var & (prim["comp_model"] == "arima")],
+        "Family": prim[ref_is_var & prim["comp_model"].isin(var_refs)],
+        "Persist": prim[ref_is_var & prim["comp_model"].isin(PERSISTENCE_MODELS)],
+        "Ablation": prim[ref_is_var & prim["comp_model"].isin(const_models)],
+        "StageOne": prim[prim["ref_model"].isin(const_models)],
     }
+    if sum(len(g) for g in groups.values()) != len(prim):
+        raise RuntimeError("Primary-family groups do not partition the family")
     for gtag, grp in groups.items():
+        sig = grp["dm_p_holm"] < 0.05
         macro(f"RollPrimary{gtag}Tests", str(int(len(grp))))
-        macro(f"RollPrimary{gtag}HolmSignificant", str(int((grp["dm_p_holm"] < 0.05).sum())))
+        macro(f"RollPrimary{gtag}HolmSignificant", str(int(sig.sum())))
+        macro(f"RollPrimary{gtag}RefBetter", str(int((sig & (grp["mean_diff"] > 0.0)).sum())))
+        macro(f"RollPrimary{gtag}CompBetter", str(int((sig & (grp["mean_diff"] < 0.0)).sum())))
+        macro(f"RollPrimary{gtag}NotSignificant", str(int((~sig).sum())))
         macro(f"RollPrimary{gtag}MaxHolmP", _p_bound(grp["dm_p_holm"].max(), "Holm", r"\le"))
         macro(f"RollPrimary{gtag}MinHolmP", _p_bound(grp["dm_p_holm"].min(), "Holm", r"\ge"))
         macro(f"RollPrimary{gtag}MinP", _p_bound(grp["dm_p"].min(), "", r"\ge"))
+    macro("RollPrimaryRollingTests", str(int(len(groups["Const"]) + len(groups["Arima"]) + len(groups["Family"]))))
+    macro("RollPrimaryIssueElevenTests", str(int(len(groups["Persist"]) + len(groups["Ablation"]) + len(groups["StageOne"]))))
+    # Number of models covered by the single-origin concentration diagnostics.
+    macro("RollDiagModelCount", str(len(DIAG_MODELS)))
     macro("RollPlatform", _tex_escape(dtext("all", "platform")))
     macro("RollStatsmodelsVersion", _tex_escape(dtext("all", "statsmodels_version")))
     for cad_id, ctag in cad_tags:
@@ -2021,7 +2231,12 @@ def render_rolling_origin_latex(
         "dynasir_stick_default",
         "dynasir_stock_tuned",
         "dynasir_stock_default",
+        "dynasir_const_last",
+        "dynasir_const_mean",
         "arima",
+        "persist_last",
+        "persist_mean",
+        "seasonal_naive",
         "static_sird",
         "linear_trend",
         "naive",
@@ -2031,7 +2246,8 @@ def render_rolling_origin_latex(
         if p_idx > 0:
             main_rows.append(r"\midrule")
         main_rows.append(f"\\multicolumn{{5}}{{l}}{{\\textbf{{{_panel_title(cad_id, ttype)}}}}} \\\\")
-        panel_rows = [sum_idx.loc[(cad_id, ttype, mk)] for mk in main_models]
+        panel_models = [mk for mk in main_models if mk in model_keys_for(CADENCE_CONFIGS[cad_id])]
+        panel_rows = [sum_idx.loc[(cad_id, ttype, mk)] for mk in panel_models]
         best = {
             col: min(float(r[col]) for r in panel_rows)
             for col in ("mae_cases_mean", "smape_cases_mean", "mae_deaths_mean", "smape_deaths_mean")
@@ -2045,7 +2261,7 @@ def render_rolling_origin_latex(
                 mean_s = f"\\textbf{{{mean_s}}}"
             return f"{mean_s} ({med_s})"
 
-        for mk in main_models:
+        for mk in panel_models:
             r = sum_idx.loc[(cad_id, ttype, mk)]
             main_rows.append(
                 f"{MODEL_TEX_LABELS[mk]} & "
@@ -2087,7 +2303,7 @@ def render_rolling_origin_latex(
         for idx_t, ttype in enumerate(("smooth", "raw")):
             if idx_t > 0:
                 out_r.append(r"\midrule")
-            for mkey, _ in MODEL_SPECS:
+            for mkey in model_keys_for(CADENCE_CONFIGS[cad_id]):
                 r = sum_idx.loc[(cad_id, ttype, mkey)]
                 out_r.append(
                     f"{TARGET_TEX_LABELS[ttype]} & {SHORT_MODEL_LABELS[mkey]} & "
@@ -2110,7 +2326,9 @@ def render_rolling_origin_latex(
         "dynasir_stick_tuned",
         "dynasir_stick_default",
         "dynasir_stock_default",
+        "dynasir_const_mean",
         "arima",
+        "persist_mean",
         "static_sird",
     ]
     hz_rows_tex: list[str] = []
@@ -2144,30 +2362,41 @@ def render_rolling_origin_latex(
         "arima": "ARIMA",
         "static_sird": "Static SIRD",
         "linear_trend": "Linear trend",
+        "dynasir_const_last": "Const. (last)",
+        "dynasir_const_mean": "Const. (mean)",
+        "persist_last": "Persist. (last)",
+        "persist_mean": "Persist. (mean)",
+        "seasonal_naive": "Seasonal naive",
     }
-    pair_rows_tex: list[str] = []
-    for p_idx, (cad_id, ttype) in enumerate(PRIMARY_PANELS):
-        if p_idx > 0:
-            pair_rows_tex.append(r"\midrule")
-        cad_lbl = ("Daily" if cad_id == "daily_verified" else "Weekly") + (
-            " (sm.)" if ttype == "smooth" else " (raw)"
-        )
-        for ref_k, comp_k in PRIMARY_COMPARISONS:
-            for metric, out_lbl in (("smape_cases", "Cases"), ("smape_deaths", "Deaths")):
-                pr = pair_idx.loc[(cad_id, ttype, ref_k, comp_k, metric)]
-                kern = "" if pr["dm_kernel"] == "rectangular" else r"$^{\dagger}$"
-                pair_rows_tex.append(
-                    f"{cad_lbl} & {pair_short[comp_k]} vs.\\ {pair_short[ref_k]} & {out_lbl} & "
-                    f"{float(pr['mean_diff']):.1f} & "
-                    f"{_fmt_ci(pr['ci95_lo'], pr['ci95_hi'])} & "
-                    f"{float(pr['win_rate_pct']):.1f} & "
-                    f"{float(pr['dm_stat']):.2f}{kern} & "
-                    f"{_fmt_p(pr['dm_p'])} & "
-                    f"{_fmt_p(pr['dm_p_holm'])} & "
-                    f"{_fmt_p(pr['dm_p_bartlett'])} & "
-                    f"{_fmt_p(pr['wilcoxon_p'])} \\\\"
-                )
-    macro("RollingOriginPairedTestsRows", "\n".join(pair_rows_tex))
+
+    def _paired_rows(comparisons: list[tuple[str, str]]) -> str:
+        rows_tex: list[str] = []
+        for p_idx, (cad_id, ttype) in enumerate(PRIMARY_PANELS):
+            if p_idx > 0:
+                rows_tex.append(r"\midrule")
+            cad_lbl = ("Daily" if cad_id == "daily_verified" else "Weekly") + (
+                " (sm.)" if ttype == "smooth" else " (raw)"
+            )
+            for ref_k, comp_k in comparisons_for(CADENCE_CONFIGS[cad_id], comparisons):
+                for metric, out_lbl in (("smape_cases", "Cases"), ("smape_deaths", "Deaths")):
+                    pr = pair_idx.loc[(cad_id, ttype, ref_k, comp_k, metric)]
+                    kern = "" if pr["dm_kernel"] == "rectangular" else r"$^{\dagger}$"
+                    rows_tex.append(
+                        f"{cad_lbl} & {pair_short[comp_k]} vs.\\ {pair_short[ref_k]} & {out_lbl} & "
+                        f"{_fmt_signed(pr['mean_diff'])} & "
+                        f"{_fmt_ci(pr['ci95_lo'], pr['ci95_hi'])} & "
+                        f"{float(pr['win_rate_pct']):.1f} & "
+                        f"{_fmt_signed(pr['dm_stat'], 2)}{kern} & "
+                        f"{_fmt_p(pr['dm_p'])} & "
+                        f"{_fmt_p(pr['dm_p_holm'])} & "
+                        f"{_fmt_p(pr['dm_p_bartlett'])} & "
+                        f"{_fmt_p(pr['wilcoxon_p'])} \\\\"
+                    )
+        return "\n".join(rows_tex)
+
+    macro("RollingOriginPairedTestsRows", _paired_rows(ROLLING_PRIMARY_COMPARISONS))
+    # Supplementary Table S13: incidence persistence and constant-rate ablation (Issue #11)
+    macro("RollingOriginAblationPairedTestsRows", _paired_rows(ABLATION_PRIMARY_COMPARISONS))
 
     return "\n".join(lines) + "\n"
 
@@ -2461,7 +2690,10 @@ def _run_render_stage() -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run the causal dual-cadence rolling-origin evaluation (#10)."
+        description=(
+            "Run the causal dual-cadence rolling-origin evaluation (#10) with the "
+            "incidence-persistence baselines and constant-rate ablation (#11)."
+        )
     )
     parser.add_argument(
         "--stage",

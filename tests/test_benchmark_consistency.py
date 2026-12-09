@@ -123,6 +123,68 @@ def test_latex_macros_match_canonical_csvs_byte_for_byte() -> None:
     assert m_naive.group(1) == f"{diff_naive:,.1f}"
     assert m_arima.group(1) == f"{diff_arima:,.1f}"
 
+    # Issue #11 guard: the "strongest comparator" macros name the non-DynaSIR row with
+    # the lowest incident MAPE, so the manuscript cannot quote a weaker comparator.
+    comparators = results_df[~results_df["short_key"].str.startswith("dynasir")]
+    for outcome, tag in (("cases", "Case"), ("deaths", "Death")):
+        best = comparators.loc[comparators[f"mape_incident_{outcome}"].idxmin()]
+        m_best = re.search(
+            rf"\\newcommand\{{\\BestComp{tag}MAPE\}}\{{([0-9.,]+)\}}", actual_tex
+        )
+        assert m_best, f"Missing \\BestComp{tag}MAPE"
+        assert m_best.group(1) == f"{float(best[f'mape_incident_{outcome}']):,.1f}"
+        gap = float(best[f"mape_incident_{outcome}"]) - float(
+            by_key["dynasir_central"][f"mape_incident_{outcome}"]
+        )
+        m_gap = re.search(
+            rf"\\newcommand\{{\\AbsMapeGap{tag}VsBestComp\}}\{{([0-9.,-]+)\}}", actual_tex
+        )
+        assert m_gap, f"Missing \\AbsMapeGap{tag}VsBestComp"
+        assert m_gap.group(1) == f"{gap:,.1f}"
+
+
+def test_table1_incidence_baselines_use_only_training_increments() -> None:
+    """ARIMA (log, d=1) and the persistence rows are functions of pre-origin data only (#11)."""
+    from benchmark_static_vs_dynamic import (
+        PERSISTENCE_MEAN_STEPS,
+        PERSISTENCE_SEASON_STEPS,
+        fit_incidence_persistence,
+    )
+
+    raw_df = load_frozen_owid("OWID_WRL", cadence="raw_daily_full", end_date=SUBMITTED_END_DATE)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        container = DataContainer(raw_df, window=7)
+    data_fit = container.data[["C", "D", "I", "R", "N"]].dropna()
+    n_train = int(len(data_fit) * 0.8)
+    t0 = data_fit.index[n_train - 1]
+
+    baseline = fit_incidence_persistence(raw_df, data_fit, split_ratio=0.8, eval_steps=12)
+    perturbed_raw = raw_df.copy()
+    future = perturbed_raw.index > t0
+    for col in ("C", "D"):
+        bump = np.cumsum(np.full(int(future.sum()), 1.0e6))
+        perturbed_raw.loc[future, col] = perturbed_raw.loc[future, col].to_numpy() + bump
+    perturbed = fit_incidence_persistence(perturbed_raw, data_fit, split_ratio=0.8, eval_steps=12)
+    assert [r["short_key"] for r in baseline] == ["persist_last", "persist_mean", "seasonal_naive"]
+    for res_a, res_b in zip(baseline, perturbed):
+        for col in ("C", "D"):
+            assert np.array_equal(np.asarray(res_a["pred"][col]), np.asarray(res_b["pred"][col]))
+
+    # Closed forms on the raw increments at or before the origin.
+    inc_c = raw_df["C"].loc[:t0].diff().to_numpy()[1:]
+    by_key = {r["short_key"]: r for r in baseline}
+    anchor_c = float(data_fit["C"].iloc[n_train - 1])
+    last = _backward_increments(np.asarray(by_key["persist_last"]["pred"]["C"]), anchor_c)
+    mean = _backward_increments(np.asarray(by_key["persist_mean"]["pred"]["C"]), anchor_c)
+    seas = _backward_increments(np.asarray(by_key["seasonal_naive"]["pred"]["C"]), anchor_c)
+    assert np.allclose(last, inc_c[-1], rtol=0.0, atol=1e-6)
+    assert np.allclose(mean, inc_c[-PERSISTENCE_MEAN_STEPS:].mean(), rtol=1e-9, atol=1e-6)
+    expected_seas = np.array(
+        [inc_c[-PERSISTENCE_SEASON_STEPS + (h % PERSISTENCE_SEASON_STEPS)] for h in range(12)]
+    )
+    assert np.allclose(seas, expected_seas, rtol=0.0, atol=1e-6)
+
 
 def test_issue6_smape_table_fig3_and_notation_guards() -> None:
     actual_tex = LATEX_TEX.read_text(encoding="utf-8")
@@ -133,12 +195,28 @@ def test_issue6_smape_table_fig3_and_notation_guards() -> None:
     )
     assert supp_match, "Missing \\BenchmarkSuppSummaryRows in benchmark_metrics.tex"
     supp_rows = [line for line in supp_match.group(1).strip().splitlines() if line.strip()]
-    assert len(supp_rows) == 6
+    # Ten rows since Issue #11: two DynaSIR rows, ARIMA on log incidence, three
+    # incidence-persistence rows, cumulative persistence, Static SIRD, the legacy
+    # ARMA-on-levels row, and Linear Trend.
+    assert len(supp_rows) == 10
+    row_labels = [row.split("&")[0].strip() for row in supp_rows]
+    assert row_labels == [
+        "Dynamic SIRD (dynasir)",
+        "Dynamic SIRD (ensemble mean)",
+        r"ARIMA Incidence ($\log$, $d=1$)",
+        "Incidence Persistence (7-day mean)",
+        "Incidence Persistence (last observed)",
+        "Seasonal Naive Incidence (7-day)",
+        "Naive Persistence",
+        "Static SIRD",
+        "ARMA on Levels (legacy specification)",
+        "Linear Trend",
+    ]
     for row in supp_rows:
         assert row.count("&") == 8, f"Expected 9 columns in Table S1 row: {row}"
 
     supp_block = supp_match.group(1)
-    for expected_smape in ("6.9", "5.7", "7.2", "7.9", "200.0"):
+    for expected_smape in ("6.9", "5.7", "7.2", "7.9", "8.0", "6.3", "8.3", "200.0"):
         assert expected_smape in supp_block, f"Expected sMAPE value {expected_smape} in Table S1"
 
     fig3_path = REPO_ROOT / "paper" / "figures" / "parameter_drift_visualization.png"

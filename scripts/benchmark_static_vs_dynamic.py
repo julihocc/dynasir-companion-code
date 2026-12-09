@@ -289,6 +289,83 @@ def _fit_best_arima_incidence(increments: np.ndarray):
     return best_fit, best_order, best_aic
 
 
+ARIMA_LOGDIFF_MAX_ORDER = 3
+
+
+def fit_best_arima_logdiff(increments: np.ndarray):
+    """AIC-select ARIMA(p,1,q), p,q <= 3, on log1p of non-negative incidence.
+
+    Epidemic incidence is non-stationary in level and multiplicative in scale, so
+    the reference ARIMA comparator differences the log series once. (The legacy
+    ARMA(p,0,q)-with-constant on untransformed levels, kept as ``arma_levels``
+    for continuity with Table 1, reverts to the full-history sample mean.)
+    Preference is given to fits whose likelihood optimizer reports convergence;
+    returns (fit, order, aic, n_nonconverged_candidates).
+    """
+    y = np.log1p(np.maximum(np.asarray(increments, dtype=float).reshape(-1), 0.0))
+    y = y[np.isfinite(y)]
+    if len(y) < 10:
+        raise RuntimeError("not enough finite increments for ARIMA fitting")
+
+    best: tuple[bool, float, object, tuple[int, int, int]] | None = None
+    n_nonconverged = 0
+    for p_ord in range(ARIMA_LOGDIFF_MAX_ORDER + 1):
+        for q_ord in range(ARIMA_LOGDIFF_MAX_ORDER + 1):
+            order = (p_ord, 1, q_ord)
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    fit = ARIMA(y, order=order).fit()
+            except Exception:
+                continue
+            if not np.isfinite(fit.aic):
+                continue
+            converged = bool(getattr(fit, "mle_retvals", {}).get("converged", True))
+            if not converged:
+                n_nonconverged += 1
+            cand = (converged, float(fit.aic), fit, order)
+            if best is None or (cand[0], -cand[1]) > (best[0], -best[1]):
+                best = cand
+    if best is None:
+        raise RuntimeError("all ARIMA(p,1,q) orders failed")
+    return best[2], best[3], best[1], n_nonconverged
+
+
+def incidence_persistence_forecasts(
+    increments: np.ndarray,
+    steps: int,
+    mean_steps: int,
+    season_steps: int,
+) -> dict[str, np.ndarray]:
+    """Incidence-persistence forecasts for steps 1..H from raw increments <= t_0.
+
+    Input: the raw incident series x_1..x_T observed at or before the origin,
+    the horizon H, the trailing-mean length m, and the season length s.
+    Output (each clipped at zero, since incidence is non-negative):
+    - ``persist_last``: x_T for every step.
+    - ``persist_mean``: mean(x_{T-m+1}..x_T) for every step.
+    - ``seasonal_naive`` (only if s >= 2): x_{T-s+1+((h-1) mod s)} at step h.
+    """
+    x = np.nan_to_num(
+        np.asarray(increments, dtype=float).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0
+    )
+    need = max(1, int(mean_steps), int(season_steps))
+    if len(x) < need:
+        raise RuntimeError(f"Need at least {need} raw increments, found {len(x)}")
+    out = {
+        "persist_last": np.full(steps, max(float(x[-1]), 0.0), dtype=float),
+        "persist_mean": np.full(
+            steps, max(float(np.mean(x[-int(mean_steps):])), 0.0), dtype=float
+        ),
+    }
+    if int(season_steps) >= 2:
+        season = x[-int(season_steps):]
+        out["seasonal_naive"] = np.maximum(
+            np.array([season[h % int(season_steps)] for h in range(steps)], dtype=float), 0.0
+        )
+    return out
+
+
 def _forecast_arima_cumulative(
     train_cumulative: pd.Series, steps: int
 ) -> tuple[np.ndarray, tuple[int, int, int], float]:
@@ -315,8 +392,8 @@ def fit_arima_incidence(
     d_pred, d_order, d_aic = _forecast_arima_cumulative(train["D"], len(test))
 
     return {
-        "name": "ARIMA Incidence",
-        "short_key": "arima",
+        "name": "ARMA on Levels (legacy specification)",
+        "short_key": "arma_levels",
         "in_main_table": True,
         "point_forecast_type": "aic_arma_cumulated_increments",
         "selected_var_lag": None,
@@ -330,6 +407,104 @@ def fit_arima_incidence(
             "deaths_aic": d_aic,
         },
     }
+
+
+def fit_arima_logdiff_incidence(
+    data_df: pd.DataFrame, split_ratio: float = 0.8, eval_steps: int = 12
+) -> dict:
+    """Reference ARIMA: AIC-selected ARIMA(p,1,q) on log1p of smoothed incidence.
+
+    Same specification as the rolling-origin comparator; the median forecast is
+    back-transformed with expm1 and accumulated from the training endpoint.
+    """
+    n_train = int(len(data_df) * split_ratio)
+    train = data_df.iloc[:n_train].copy()
+    test = data_df.iloc[n_train:n_train + eval_steps].copy()
+
+    pred: dict[str, np.ndarray] = {}
+    params: dict[str, object] = {}
+    for comp, tag in (("C", "cases"), ("D", "deaths")):
+        cumulative = train[comp].astype(float).to_numpy()
+        increments = np.maximum(
+            np.nan_to_num(np.diff(cumulative), nan=0.0, posinf=0.0, neginf=0.0), 0.0
+        )
+        fit, order, aic, n_bad = fit_best_arima_logdiff(increments)
+        with np.errstate(over="ignore"):
+            f_inc = np.expm1(np.asarray(fit.forecast(steps=len(test)), dtype=float).reshape(-1))
+        f_inc = np.maximum(np.nan_to_num(f_inc, nan=0.0, posinf=0.0, neginf=0.0), 0.0)
+        pred[comp] = cumulative[-1] + np.cumsum(f_inc)
+        params[f"{tag}_order"] = str(order)
+        params[f"{tag}_aic"] = float(aic)
+        params[f"{tag}_nonconverged_candidates"] = int(n_bad)
+
+    return {
+        "name": "ARIMA Incidence (log, d=1)",
+        "short_key": "arima",
+        "in_main_table": True,
+        "point_forecast_type": "aic_arima_p1q_log1p_increments",
+        "selected_var_lag": None,
+        "train": train,
+        "test": test,
+        "pred": pred,
+        "params": params,
+    }
+
+
+PERSISTENCE_MEAN_STEPS = 7
+PERSISTENCE_SEASON_STEPS = 7
+
+PERSISTENCE_LABELS: dict[str, tuple[str, str]] = {
+    "persist_last": ("Incidence Persistence (last observed)", "raw_last_increment"),
+    "persist_mean": ("Incidence Persistence (7-day mean)", "raw_trailing_mean_increment"),
+    "seasonal_naive": ("Seasonal Naive Incidence (7-day)", "raw_seasonal_naive_increment"),
+}
+
+
+def fit_incidence_persistence(
+    raw_df: pd.DataFrame,
+    data_df: pd.DataFrame,
+    split_ratio: float = 0.8,
+    eval_steps: int = 12,
+) -> list[dict]:
+    """Incidence-persistence baselines from raw increments at or before t_stop.
+
+    Input: the raw cumulative series and the smoothed benchmark frame (which
+    fixes the split and the cumulative anchor). Output: one result per
+    baseline (last observed raw increment, trailing 7-day mean of raw
+    increments, 7-day seasonal naive), with cumulative paths accumulated from
+    the smoothed training endpoint so that incident scoring matches the other
+    rows.
+    """
+    n_train = int(len(data_df) * split_ratio)
+    train = data_df.iloc[:n_train].copy()
+    test = data_df.iloc[n_train:n_train + eval_steps].copy()
+    t_stop = train.index[-1]
+    raw_tr = raw_df.loc[raw_df.index <= t_stop]
+
+    forecasts: dict[str, dict[str, np.ndarray]] = {}
+    for comp in ("C", "D"):
+        raw_inc = raw_tr[comp].astype(float).diff().to_numpy()[1:]
+        by_model = incidence_persistence_forecasts(
+            raw_inc, len(test), PERSISTENCE_MEAN_STEPS, PERSISTENCE_SEASON_STEPS
+        )
+        for key, f_inc in by_model.items():
+            forecasts.setdefault(key, {})[comp] = float(train[comp].iloc[-1]) + np.cumsum(f_inc)
+
+    results: list[dict] = []
+    for key, (label, kind) in PERSISTENCE_LABELS.items():
+        results.append(
+            {
+                "name": label,
+                "short_key": key,
+                "in_main_table": True,
+                "point_forecast_type": kind,
+                "selected_var_lag": None,
+                "train": train,
+                "test": test,
+                "pred": forecasts[key],
+            }
+        )
+    return results
 
 
 def _extract_scenario_stacks(
@@ -598,14 +773,23 @@ def main() -> None:
     static_res = fit_static_sird(data_fit, split_ratio=0.8, eval_steps=eval_steps)
     naive_res = fit_naive_persistence(data_fit, split_ratio=0.8, eval_steps=eval_steps)
     trend_res = fit_linear_trend(data_fit, split_ratio=0.8, eval_steps=eval_steps)
-    arima_res = fit_arima_incidence(data_fit, split_ratio=0.8, eval_steps=eval_steps)
+    arma_res = fit_arima_incidence(data_fit, split_ratio=0.8, eval_steps=eval_steps)
+    arima_res = fit_arima_logdiff_incidence(data_fit, split_ratio=0.8, eval_steps=eval_steps)
+    persistence_res = fit_incidence_persistence(
+        raw_df, data_fit, split_ratio=0.8, eval_steps=eval_steps
+    )
     print("  - Static SIRD: done")
     print("  - Naive persistence: done")
     print("  - Linear trend (endpoint-anchored): done")
     print(
-        "  - ARIMA Incidence: done "
+        "  - ARIMA Incidence (log, d=1): done "
         f"(cases {arima_res['params']['cases_order']}, deaths {arima_res['params']['deaths_order']})"
     )
+    print(
+        "  - ARMA on levels (legacy specification): done "
+        f"(cases {arma_res['params']['cases_order']}, deaths {arma_res['params']['deaths_order']})"
+    )
+    print("  - Incidence persistence (last observed, 7-day mean, 7-day seasonal naive): done")
 
     print("\n[4/5] Fitting single-pass leak-free Dynamic SIRD via Model(container, stop=t_stop)...")
     central_res, ens_res, bands, _ = fit_dynamic_sird(
@@ -616,7 +800,16 @@ def main() -> None:
         f"27 scenarios)"
     )
 
-    all_results = [naive_res, arima_res, trend_res, static_res, central_res, ens_res]
+    all_results = [
+        naive_res,
+        arima_res,
+        arma_res,
+        *persistence_res,
+        trend_res,
+        static_res,
+        central_res,
+        ens_res,
+    ]
 
     print("\n[5/5] Building canonical CSVs and LaTeX macros...")
     results_df = build_results_table(all_results)

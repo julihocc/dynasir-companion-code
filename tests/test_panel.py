@@ -304,10 +304,25 @@ def test_model_fit_tables_are_complete(inputs) -> None:
 # LaTeX macros are rounded and must match exactly. Refitting ARIMA or the ARMA
 # on levels runs a numerical likelihood optimizer whose result can move by
 # about 1e-5 relative across CPUs (as in the Issue 12 tests).
+# The ARMA on untransformed levels (no stationarity or invertibility
+# constraints) is worse conditioned: at flu_usa origin 20 the selected
+# ARMA(3,0,3) gives a case sMAPE of 13.6511 with OpenBLAS AVX-512 kernels
+# (SkylakeX, as in the committed outputs) and 13.6306 with AVX2 kernels
+# (Haswell, Zen; most GitHub runners), a relative difference of 1.5e-3.
+# Any other order moves that score by more than 10% (11.75 for ARMA(1,0,3),
+# 11.23 for ARMA(2,0,3)), so 1e-2 still detects a change of selected order.
 DERIVED_REL_TOL = 1e-10
 OPTIMIZER_MODELS = frozenset({"arima", "arma_levels"})
 OPTIMIZER_REL_TOL = 1e-3
+ARMA_LEVELS_REL_TOL = 1e-2
 REFIT_REL_TOL = 1e-6
+
+
+def _point_rel_tol(model_key: str) -> float:
+    """Relative tolerance for a refitted point model across CPUs."""
+    if model_key == "arma_levels":
+        return ARMA_LEVELS_REL_TOL
+    return OPTIMIZER_REL_TOL if model_key in OPTIMIZER_MODELS else REFIT_REL_TOL
 
 
 def _assert_csv_matches(frame: pd.DataFrame, path: Path, key: str) -> None:
@@ -359,7 +374,7 @@ def test_committed_rows_are_reproduced_at_one_origin(inputs, ds_id, o_idx) -> No
     )
     assert set(got_p.index) == set(ref_p.index)
     for model_key in ref_p.index:
-        tol = OPTIMIZER_REL_TOL if model_key in OPTIMIZER_MODELS else REFIT_REL_TOL
+        tol = _point_rel_tol(model_key)
         for col in ("smape_cases", "smape_deaths", "mae_cases", "mae_deaths"):
             np.testing.assert_allclose(
                 float(got_p.loc[model_key, col]),

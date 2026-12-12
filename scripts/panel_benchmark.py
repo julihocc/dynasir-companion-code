@@ -29,8 +29,12 @@ is selected per dataset on its validation origins only.
 
 Reporting-completeness rule (fixed from the reported counts alone, before any
 forecast was run on the panel): a country is evaluated if at most 10% of the
-weeks after the training boundary have zero reported new cases and at most 10%
-have zero reported new deaths.
+weeks after the training boundary have zero (or negative) reported new cases
+and at most 10% have zero (or negative) reported new deaths. These weeks run to
+the end of the window and so include the held-out test weeks: the rule reads
+reporting information from the test period, although it measures reporting
+completeness and not forecast accuracy. Counting only the weeks up to the
+validation boundary, South Africa would pass (the manuscript says so).
 
 Per origin the script computes (i) every point model of
 ``rolling_origin_benchmark.forecast_all_models`` on the held-out origins and

@@ -1373,7 +1373,10 @@ def _fmt_p_prose(p: float, sub: str = "") -> str:
 
 def _fmt_signed(value: float, dec: int = 3) -> str:
     """Signed number in math mode (a text-mode hyphen is not a minus sign)."""
-    return f"${float(value):.{dec}f}$"
+    rounded = round(float(value), dec)
+    if rounded == 0.0:
+        rounded = 0.0
+    return f"${rounded:.{dec}f}$"
 
 
 def _fmt_ci(lo: float, hi: float, dec: int = 1) -> str:

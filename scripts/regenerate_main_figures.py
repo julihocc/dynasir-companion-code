@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter
 
 warnings.filterwarnings("ignore")
 
@@ -75,6 +76,13 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 ONSET_COLOR = "#E5E5E5"
+
+
+@FuncFormatter
+def _day_month(x: float, pos: int | None = None) -> str:
+    """Tick label such as "8 Feb"; strftime's "%-d" is not available on Windows."""
+    d = mdates.num2date(x)
+    return f"{d.day} {d:%b}"
 
 
 def _onset_end(full: pd.DataFrame) -> pd.Timestamp:
@@ -323,7 +331,7 @@ def fig_forecast(
         ax.set_ylabel(ylabel)
         ax.set_ylim(bottom=0.0)
         ax.xaxis.set_major_locator(mdates.DayLocator(bymonthday=(8, 12, 16)))
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%-d %b"))
+        ax.xaxis.set_major_formatter(_day_month)
         ax.margins(x=0.02)
 
     handles = [

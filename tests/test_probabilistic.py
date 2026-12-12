@@ -28,6 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import probabilistic_rolling_benchmark as prb  # noqa: E402
 import regenerate_main_figures as rmf  # noqa: E402
+import rolling_origin_benchmark as rob  # noqa: E402
 from frozen_owid_loader import load_frozen_owid  # noqa: E402
 from probabilistic_rolling_benchmark import (  # noqa: E402
     BASE_CSV_PATH,
@@ -309,8 +310,46 @@ def test_simulate_latent_paths_handles_rank_deficient_covariance() -> None:
         simulate_latent_paths(bad_proc, 5, 10, np.random.default_rng(7))
 
 
+def test_simulate_latent_paths_without_lags_draws_around_the_intercept() -> None:
+    """A Stage 2 process with no lag (AIC may select k_ar = 0) is intercept plus noise.
+
+    Built by hand, so that the zero-lag branch is covered whatever lag AIC
+    selects on the synthetic frames of the fallback-branch test below.
+    """
+    intercept = np.array([-2.5, -4.0])
+    proc = prb.LatentProcess(
+        cols=("log_alpha", "rho", "omega"),
+        varying_cols=("log_alpha", "omega"),
+        const_values={"rho": -3.0},
+        intercept=intercept,
+        coefs=np.empty((0, 2, 2)),
+        sigma_u=np.diag([0.04, 0.01]),
+        history=np.empty((0, 2)),
+        var_path="partial_var",
+    )
+    assert proc.k_ar == 0
+
+    z0 = simulate_latent_paths(proc, 6, 3, rng=None)
+    assert np.array_equal(z0[:, :, 0], np.full((3, 6), -2.5))
+    assert np.array_equal(z0[:, :, 1], np.full((3, 6), -3.0))
+    assert np.array_equal(z0[:, :, 2], np.full((3, 6), -4.0))
+
+    z = simulate_latent_paths(proc, 6, 4000, rng=np.random.default_rng(3))
+    assert np.all(z[:, :, 1] == -3.0)
+    draws = z[:, :, [0, 2]]
+    assert np.allclose(draws.mean(axis=(0, 1)), intercept, atol=0.01)
+    assert np.allclose(draws.var(axis=(0, 1)), [0.04, 0.01], rtol=0.05)
+    # No lag means no carry-over from one step to the next.
+    assert abs(float(np.corrcoef(draws[:, 0, 0], draws[:, 1, 0])[0, 1])) < 0.06
+
+
 def test_stage2_fallback_branches_zero_noise_parity_with_harness() -> None:
-    """full_var (k_ar=0), partial_var, autoreg, and constant branches match the harness."""
+    """full_var, partial_var, autoreg, and constant branches match the harness.
+
+    The VAR branches choose their lag by AIC, so the test accepts any lag up to
+    the search bound and only requires the harness to select the same one; the
+    fixed-order autoregression and the constant branch have known lags.
+    """
     df_tr = pd.DataFrame(
         {
             "S": [9.9e5],
@@ -330,7 +369,7 @@ def test_stage2_fallback_branches_zero_noise_parity_with_harness() -> None:
     idx = pd.date_range(end="2022-05-25", periods=100, freq="W-SUN")
 
     cases: list[tuple[str, dict[str, float], int | None]] = [
-        ("full_var", {}, 0),
+        ("full_var", {}, None),
         ("partial_var", {"omega": -4.0}, None),
         ("autoreg", {"rho": -2.5, "omega": -4.0}, 2),
         ("constant", {"log_alpha": -2.5, "rho": -2.5, "omega": -4.0}, 0),
@@ -348,6 +387,8 @@ def test_stage2_fallback_branches_zero_noise_parity_with_harness() -> None:
         _, _, pt_c, pt_d, info = forecast_var_from_stage1(df_tr, fit_df, spec, variant, 2)
         assert proc.var_path == info["var_path"]
         assert proc.k_ar == info["selected_lag"]
+        assert 0 <= proc.k_ar <= int(info["lag_bound"])
+        assert proc.history.shape == (proc.k_ar, len(proc.varying_cols))
 
         z0 = simulate_latent_paths(proc, spec.horizon, 1, rng=None)
         a0, b0, g0 = prb._latent_paths_to_rates(z0, proc.cols, variant)
@@ -740,10 +781,33 @@ def test_manuscript_wiring_and_single_percentile_definition() -> None:
     assert "Scenario Band" not in fig_script
     assert "27-Scenario Ensemble Mean" not in fig_script
 
-    assert prb._fmt_signed(-0.004, 2) == "$0.00$"
-    assert prb._fmt_signed(-0.0004, 3) == "$0.000$"
-    assert r"$-0.00$" not in macros_tex
-    assert r"$-0.000$" not in macros_tex
+    # No committed number prints as a negative zero, standalone or as an interval bound.
+    assert not re.search(r"-0\.0+(?![0-9])", macros_tex)
+
+
+def test_number_formatters_are_shared_and_never_print_negative_zero() -> None:
+    """One formatter behind ``_fmt_signed`` and ``_fmt_ci`` in both benchmark scripts."""
+    assert prb._fmt_signed is rob._fmt_signed
+    assert prb._fmt_ci is rob._fmt_ci
+
+    # A value that rounds to zero prints without a sign.
+    assert rob._fmt_fixed(-0.004, 2) == "0.00"
+    assert rob._fmt_fixed(-0.0004, 3) == "0.000"
+    assert rob._fmt_fixed(-0.0, 1) == "0.0"
+    assert rob._fmt_fixed(-0.4, 0) == "0"
+    assert rob._fmt_signed(-0.004, 2) == "$0.00$"
+    assert rob._fmt_signed(-0.0004, 3) == "$0.000$"
+    assert rob._fmt_signed(-0.04) == "$0.0$"
+    assert rob._fmt_ci(-0.0004, 0.5, 3) == "$[0.000, 0.500]$"
+    assert rob._fmt_ci(-0.04, -0.001) == "$[-0.04, 0.00]$"
+
+    # Other values keep their sign; the default interval gets two decimals near 0.
+    assert rob._fmt_signed(-0.006, 2) == "$-0.01$"
+    assert rob._fmt_signed(2.345, 2) == f"${2.345:.2f}$"
+    assert rob._fmt_ci(-1.26, 3.14) == "$[-1.3, 3.1]$"
+    assert rob._fmt_ci(-0.02, 0.3) == "$[-0.02, 0.30]$"
+    assert rob._fmt_fixed(float("nan"), 2) == "nan"
+    assert rob._fmt_fixed(float("-inf"), 2) == "-inf"
 
 
 def test_reported_interval_claims_hold_in_the_committed_results() -> None:

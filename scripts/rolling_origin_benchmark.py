@@ -1966,18 +1966,43 @@ def _fmt_p_prose(p: float, sub: str = "") -> str:
     return f"${sym} = {pv:.3f}$"
 
 
-def _fmt_ci(lo: float, hi: float) -> str:
-    """Interval with one decimal, or two when a bound would print as 0.0.
+def _fmt_fixed(value: float, dec: int) -> str:
+    """Fixed-point text of ``value`` with ``dec`` decimals, never a negative zero.
 
-    Typeset in math mode so that negative bounds carry a minus sign, not a hyphen.
+    Input: a real number and a number of decimals ``dec >= 0``. Output: the
+    string that ``f"{value:.{dec}f}"`` gives, except that a value which rounds
+    to zero prints without a sign (``-0.004`` with two decimals gives ``0.00``,
+    not ``-0.00``). Non-finite values print as Python formats them. This is the
+    one number formatter behind ``_fmt_signed`` and ``_fmt_ci`` here and in
+    ``probabilistic_rolling_benchmark.py``.
     """
-    dec = 2 if min(abs(float(lo)), abs(float(hi))) < 0.05 else 1
-    return f"$[{float(lo):.{dec}f}, {float(hi):.{dec}f}]$"
+    text = f"{float(value):.{int(dec)}f}"
+    if text.startswith("-") and float(text) == 0.0:
+        text = text[1:]
+    return text
 
 
 def _fmt_signed(value: float, dec: int = 1) -> str:
-    """Signed number in math mode (a text-mode hyphen is not a minus sign)."""
-    return f"${float(value):.{dec}f}$"
+    """Signed number in math mode (a text-mode hyphen is not a minus sign).
+
+    Input: a real number and a number of decimals. Output: ``$x$`` with ``x``
+    from ``_fmt_fixed``, so a value that rounds to zero prints without a sign
+    (``$0.0$`` with one decimal).
+    """
+    return f"${_fmt_fixed(value, dec)}$"
+
+
+def _fmt_ci(lo: float, hi: float, dec: int | None = None) -> str:
+    """Interval ``$[lo, hi]$`` in math mode, bounds formatted by ``_fmt_fixed``.
+
+    Input: the two bounds and a number of decimals. With ``dec=None`` the
+    interval gets one decimal, or two when a bound would print as 0.0. Math
+    mode makes negative bounds carry a minus sign, not a hyphen, and a bound
+    that rounds to zero prints without a sign.
+    """
+    if dec is None:
+        dec = 2 if min(abs(float(lo)), abs(float(hi))) < 0.05 else 1
+    return f"$[{_fmt_fixed(lo, dec)}, {_fmt_fixed(hi, dec)}]$"
 
 
 def _tex_escape(text: str) -> str:

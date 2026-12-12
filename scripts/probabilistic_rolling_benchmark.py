@@ -92,6 +92,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from benchmark_static_vs_dynamic import (  # noqa: E402
     _backward_increments,
+    arima_optimizer_converged,
     fit_best_arima_logdiff,
     incidence_persistence_forecasts,
 )
@@ -464,7 +465,7 @@ def arima_native_quantiles(
     fit, order, _, n_nonconverged = fit_best_arima_logdiff(increments)
     if fit_info is not None:
         fit_info["order"] = "-".join(str(int(v)) for v in order)
-        fit_info["converged"] = bool(getattr(fit, "mle_retvals", {}).get("converged", True))
+        fit_info["converged"] = arima_optimizer_converged(fit)
         fit_info["nonconverged_candidates"] = int(n_nonconverged)
     fc = fit.get_forecast(steps=steps)
     mean = np.asarray(fc.predicted_mean, dtype=float).reshape(-1)

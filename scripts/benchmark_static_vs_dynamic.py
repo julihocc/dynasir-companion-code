@@ -292,6 +292,19 @@ def _fit_best_arima_incidence(increments: np.ndarray):
 ARIMA_LOGDIFF_MAX_ORDER = 3
 
 
+def arima_optimizer_converged(fit) -> bool:
+    """Whether the likelihood optimizer of a statsmodels fit reports convergence.
+
+    Input: a fitted statsmodels results object. Output: ``True`` unless its
+    ``mle_retvals`` dictionary reports ``converged = False``. statsmodels sets
+    ``mle_retvals`` to ``None`` when no optimization runs (every parameter
+    fixed); that case, a missing attribute, and a missing ``converged`` key all
+    count as converged, because no optimizer failed.
+    """
+    retvals = getattr(fit, "mle_retvals", None) or {}
+    return bool(retvals.get("converged", True))
+
+
 def fit_best_arima_logdiff(increments: np.ndarray):
     """AIC-select ARIMA(p,1,q), p,q <= 3, on log1p of non-negative incidence.
 
@@ -320,7 +333,7 @@ def fit_best_arima_logdiff(increments: np.ndarray):
                 continue
             if not np.isfinite(fit.aic):
                 continue
-            converged = bool(getattr(fit, "mle_retvals", {}).get("converged", True))
+            converged = arima_optimizer_converged(fit)
             if not converged:
                 n_nonconverged += 1
             cand = (converged, float(fit.aic), fit, order)

@@ -1731,20 +1731,26 @@ def render_panel_latex(
             )
     block("PanelShiftTableRows", rows)
 
-    # Fit status (all datasets, validation and held-out origins)
-    fd = fit_diag_df
-    macro("PanelFitOrigins", _fmt_count(float(fd["n_origins"].sum())))
-    macro("PanelFitVarOther", str(int(fd["var_other"].sum())))
-    macro("PanelFitCovFallback", str(int(fd["cov_psd_fallback"].sum())))
-    macro("PanelFitArimaFits", _fmt_count(float(fd["arima_fits"].sum())))
-    macro("PanelFitArimaSelectedNonconverged", str(int(fd["arima_selected_nonconverged"].sum())))
-    macro("PanelFitArimaRandomWalk", str(int(fd["arima_random_walk"].sum())))
+    # Fit status (validation and held-out origins): the COVID-19 datasets
+    # (``PanelFit*``) and each second-pathogen dataset (``Panel<tag>Fit*``).
+    covid_ids = [ds.dataset_id for ds in PANEL_DATASETS.values() if ds.group != "pathogen"]
+    fit_groups = [("PanelFit", covid_ids)] + [
+        (f"Panel{ds.tag}Fit", [ds.dataset_id]) for ds in datasets_in_group("pathogen")
+    ]
     macro("PanelFitArimaCandidateOrders", str(ARIMA_CANDIDATE_ORDERS))
-    total_cand = float(fd["arima_fits"].sum()) * ARIMA_CANDIDATE_ORDERS
-    macro(
-        "PanelFitArimaNonconvergedCandidatePct",
-        f"{100.0 * float(fd['arima_nonconverged_candidates'].sum()) / total_cand:.1f}",
-    )
+    for prefix, ids in fit_groups:
+        fd = fit_diag_df[fit_diag_df["dataset"].isin(ids)]
+        macro(f"{prefix}Origins", _fmt_count(float(fd["n_origins"].sum())))
+        macro(f"{prefix}VarOther", str(int(fd["var_other"].sum())))
+        macro(f"{prefix}CovFallback", str(int(fd["cov_psd_fallback"].sum())))
+        macro(f"{prefix}ArimaFits", _fmt_count(float(fd["arima_fits"].sum())))
+        macro(f"{prefix}ArimaSelectedNonconverged", str(int(fd["arima_selected_nonconverged"].sum())))
+        macro(f"{prefix}ArimaRandomWalk", str(int(fd["arima_random_walk"].sum())))
+        total_cand = float(fd["arima_fits"].sum()) * ARIMA_CANDIDATE_ORDERS
+        macro(
+            f"{prefix}ArimaNonconvergedCandidatePct",
+            f"{100.0 * float(fd['arima_nonconverged_candidates'].sum()) / total_cand:.1f}",
+        )
 
     return "\n".join(lines) + "\n"
 
@@ -1790,7 +1796,7 @@ def summarize_fit_diagnostics(base_df: pd.DataFrame) -> pd.DataFrame:
             per_origin = sub.drop_duplicates("origin_idx")
             n_origins = int(len(per_origin))
             n_arima = int(len(sub))
-            if n_origins == 0 or n_arima != n_origins * len(OUTCOMES):
+            if n_origins == 0 or n_arima != n_origins * len(PANEL_DATASETS[ds_id].outcomes):
                 raise RuntimeError(f"{ds_id}/{split}: incomplete fit-status rows")
             n_bad_candidates = int(sub["arima_nonconverged_candidates"].astype(int).sum())
             rows.append(

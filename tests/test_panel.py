@@ -656,7 +656,8 @@ def test_fit_diagnostics_cover_every_origin(inputs, frames) -> None:
         col = "n_val_origins" if row["split"] == "validation" else "n_test_origins"
         assert int(row["n_origins"]) == int(inv.loc[row["dataset"], col])
         assert int(row["var_full"]) + int(row["var_other"]) == int(row["n_origins"])
-        assert int(row["arima_fits"]) == len(pb.OUTCOMES) * int(row["n_origins"])
+        n_outcomes = len(pb.PANEL_DATASETS[row["dataset"]].outcomes)
+        assert int(row["arima_fits"]) == n_outcomes * int(row["n_origins"])
         assert 0 <= int(row["arima_selected_nonconverged"]) <= int(row["arima_fits"])
         assert 0 <= int(row["cov_psd_fallback"]) <= int(row["n_origins"])
     base_df = inputs[2]
@@ -684,11 +685,20 @@ def test_reported_panel_claims_hold_in_the_committed_results(inputs, frames) -> 
     isum = frames["interval_summary"].set_index(["dataset", "outcome", "method"])
     countries = _country_ids()
 
-    # Supplementary note (iv): every selected ARIMA fit converged (non-converged
-    # candidates were passed over), and the random walk was selected only on India.
+    # Supplementary note (iv): on the COVID-19 datasets every selected ARIMA fit
+    # converged (non-converged candidates were passed over), and the random walk
+    # was selected only on India.
     fd = frames["fit_diagnostics"]
-    assert int(fd["arima_selected_nonconverged"].sum()) == 0
-    assert set(fd.loc[fd["arima_random_walk"] > 0, "dataset"]) == {"covid_ind"}
+    fd_covid = fd[fd["dataset"].isin(_covid_ids())]
+    assert int(fd_covid["arima_selected_nonconverged"].sum()) == 0
+    assert set(fd_covid.loc[fd_covid["arima_random_walk"] > 0, "dataset"]) == {"covid_ind"}
+    assert int(fd_covid["var_other"].sum()) == 0
+    # Influenza: the death share is constant (no deaths), so every Stage 2 fit
+    # holds it out of the VAR; the counts are reported separately.
+    fd_flu = fd[fd["dataset"] == "flu_usa"]
+    assert int(fd_flu["var_other"].sum()) == int(fd_flu["n_origins"].sum())
+    base_flu = inputs[2][inputs[2]["cadence"] == "flu_usa"]
+    assert set(base_flu["var_path"]) == {"partial_var"}
 
     def pooled(metric: str, comp: str) -> pd.Series:
         return pp.loc[("pooled", pb.POOLED_ID, metric, comp)]
@@ -769,6 +779,75 @@ def test_reported_panel_claims_hold_in_the_committed_results(inputs, frames) -> 
     }
     top_two = sorted(sorted(growth, key=growth.get, reverse=True)[:2])
     assert top_two == below
+
+
+def test_reported_influenza_claims_hold_in_the_committed_results(inputs, frames) -> None:
+    """Qualitative statements about the second pathogen that no macro carries."""
+    flu = "flu_usa"
+    pp = frames["point_paired"]
+    pp = pp[(pp["family"] == "pathogen") & (pp["dataset"] == flu)].set_index("comp")
+    ip = frames["interval_paired"]
+    ip = ip[(ip["family"] == "pathogen") & (ip["dataset"] == flu)].set_index("comp")
+    ps = frames["point_summary"].set_index(["dataset", "model_key"])
+    isum = frames["interval_summary"].set_index(["dataset", "outcome", "method"])
+
+    # Point accuracy: second after ARIMA; only trailing-mean persistence is
+    # significantly less accurate; ahead of last-observed persistence and of the
+    # constant-rate ablation, behind ARIMA, none of them significantly.
+    ranks = ps.loc[flu, "rank_smape_cases"]
+    assert ranks.idxmin() == "arima" and int(ranks[pb.POINT_REFERENCE]) == 2
+    assert list(pp.index[pp["dm_p_holm"] < 0.05]) == ["persist_mean"]
+    assert pp.loc["persist_mean", "mean_diff"] > 0.0
+    assert pp.loc["arima", "mean_diff"] < 0.0
+    for comp in ("persist_last", "dynasir_const_last", "dynasir_const_mean"):
+        assert pp.loc[comp, "mean_diff"] > 0.0, comp
+    assert pp.loc["dynasir_const_last", "dm_p_holm"] > 0.5
+
+    # MAE: worse than last-observed persistence; the excess comes from origins
+    # in the rise of the season and near its peak, where the last week grew and
+    # the forecast carries that growth above both persistence and the outcome.
+    assert ps.loc[(flu, pb.POINT_REFERENCE), "rel_mae_cases"] > 1.0
+    assert ps.loc[(flu, "arima"), "rel_mae_cases"] > 1.0
+    t_worst, _ = pb.worst_origin_share(inputs[1], flu, pb.POINT_REFERENCE)
+    assert t_worst == "2018-12-23"
+    point = inputs[1][inputs[1]["dataset"] == flu]
+    mae = point.pivot(index="t_stop", columns="model_key", values="mae_cases")
+    excess = (mae[pb.POINT_REFERENCE] - mae["persist_last"]).sort_values(ascending=False)
+    top = list(excess.index[:5])
+    assert sorted(top) == ["2018-12-16", "2018-12-23", "2018-12-30", "2019-02-10", "2019-02-17"]
+    assert excess.iloc[:5].sum() > excess.sum()
+    incidence = pb.load_panel_series(pb.PANEL_DATASETS[flu])["C"].astype(float).diff()
+    base = inputs[2]
+    base = base[(base["cadence"] == flu) & (base["outcome"] == "cases") & (base["split"] == "test")]
+    horizon_mean = base.groupby("t_stop")[["y_obs", "dynasir_point", "persist_last_point"]].mean()
+    for t in top:
+        ts = pd.Timestamp(t)
+        assert incidence.loc[ts] > incidence.loc[ts - pd.Timedelta(weeks=1)], t
+        row = horizon_mean.loc[t]
+        assert row["dynasir_point"] > max(row["persist_last_point"], row["y_obs"]), t
+    season = incidence.loc[pb.FLU_VAL_END : pb.FLU_WINDOW_END]
+    assert season.idxmax() == pd.Timestamp("2019-02-24")
+
+    # Intervals: close to nominal before and after CQR; WIS indistinguishable
+    # from ARIMA + CQR; only trailing-mean persistence is significantly worse.
+    for method in ("dynasir_mc", "dynasir_mc_cqr"):
+        assert 94.0 <= isum.loc[(flu, "cases", method), "coverage_95"] <= 97.0, method
+    assert ip.loc["arima_cqr", "dm_p_holm"] > 0.5
+    assert list(ip.index[ip["dm_p_holm"] < 0.05]) == ["persist_mean_conformal"]
+
+    # The CQR score barely moves from validation to test origins, unlike in most
+    # COVID-19 country panels.
+    shift = frames["shift"].set_index(["dataset", "outcome", "model", "split"])
+    cqr_col = f"cqr95_score_{prb._qname(0.95)}"
+
+    def moved(d: str, o: str) -> float:
+        return abs(
+            shift.loc[(d, o, "dynasir", "test"), cqr_col] - shift.loc[(d, o, "dynasir", "validation"), cqr_col]
+        )
+
+    assert moved(flu, "cases") < 0.05
+    country_moves = [moved(d, o) for d in _country_ids() for o in pb.OUTCOMES]
+    assert sum(m > 0.1 for m in country_moves) > len(country_moves) / 2
 
 
 def test_reporting_artefacts_named_in_the_manuscript_are_in_the_pinned_data() -> None:

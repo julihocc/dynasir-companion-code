@@ -881,3 +881,48 @@ def test_base_point_forecasts_reproduce_the_rolling_origin_harness() -> None:
                     outcome,
                     t_stop,
                 )
+
+
+def _fully_fixed_arima_fit():
+    """ARIMA(0,1,0) fit with every parameter fixed: statsmodels runs no optimizer."""
+    from statsmodels.tsa.arima.model import ARIMA
+
+    y = np.log1p(np.linspace(100.0, 400.0, 40))
+    model = ARIMA(y, order=(0, 1, 0))
+    with model.fix_params({"sigma2": 0.01}):
+        return model.fit()
+
+
+def test_arima_optimizer_converged_handles_missing_optimizer_results() -> None:
+    """A fit without optimizer results counts as converged instead of crashing."""
+    from types import SimpleNamespace
+
+    from benchmark_static_vs_dynamic import arima_optimizer_converged
+
+    fixed = _fully_fixed_arima_fit()
+    assert fixed.mle_retvals is None
+    assert arima_optimizer_converged(fixed) is True
+    assert arima_optimizer_converged(SimpleNamespace()) is True
+    assert arima_optimizer_converged(SimpleNamespace(mle_retvals={})) is True
+    assert arima_optimizer_converged(SimpleNamespace(mle_retvals={"converged": True})) is True
+    assert arima_optimizer_converged(SimpleNamespace(mle_retvals={"converged": False})) is False
+
+
+def test_arima_native_quantiles_records_fit_without_optimizer_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The panel's fit diagnostics accept a selected fit whose optimizer did not run."""
+    fixed = _fully_fixed_arima_fit()
+    monkeypatch.setattr(
+        prb,
+        "fit_best_arima_logdiff",
+        lambda increments: (fixed, (0, 1, 0), float(fixed.aic), 2),
+    )
+    info: dict[str, object] = {}
+    point, quantiles, order = prb.arima_native_quantiles(
+        np.linspace(100.0, 400.0, 40), steps=3, fit_info=info
+    )
+    assert info == {"order": "0-1-0", "converged": True, "nonconverged_candidates": 2}
+    assert order == (0, 1, 0)
+    assert point.shape == (3,)
+    assert all(q.shape == (3,) for q in quantiles.values())

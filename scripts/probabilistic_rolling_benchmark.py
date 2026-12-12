@@ -92,6 +92,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from benchmark_static_vs_dynamic import (  # noqa: E402
     _backward_increments,
+    arima_optimizer_converged,
     fit_best_arima_logdiff,
     incidence_persistence_forecasts,
 )
@@ -251,6 +252,24 @@ def fit_latent_process(fit_df: pd.DataFrame, max_lag: int) -> LatentProcess:
         history=history,
         var_path=var_path,
     )
+
+
+def covariance_uses_psd_fallback(sigma_u: np.ndarray) -> bool:
+    """Whether ``_covariance_factor`` must leave Cholesky for the eigen fallback.
+
+    Input: an innovation covariance (possibly empty). Output: ``True`` when the
+    matrix is not strictly positive definite, so that the Monte Carlo draws use
+    the clamped eigendecomposition. An empty matrix (no varying column) needs no
+    factor and gives ``False``.
+    """
+    arr = np.asarray(sigma_u, dtype=float)
+    if arr.size == 0:
+        return False
+    try:
+        np.linalg.cholesky(arr)
+    except np.linalg.LinAlgError:
+        return True
+    return False
 
 
 def _covariance_factor(sigma_u: np.ndarray) -> np.ndarray:
@@ -415,6 +434,7 @@ def simulate_incident_paths(
         "paths_active": act_i,
         "var_path": info["var_path"],
         "selected_lag": info["selected_lag"],
+        "cov_psd_fallback": covariance_uses_psd_fallback(proc.sigma_u),
     }
 
 
@@ -424,7 +444,10 @@ def simulate_incident_paths(
 
 
 def arima_native_quantiles(
-    increments: np.ndarray, steps: int, levels: tuple[float, ...] = QUANTILE_LEVELS
+    increments: np.ndarray,
+    steps: int,
+    levels: tuple[float, ...] = QUANTILE_LEVELS,
+    fit_info: dict[str, object] | None = None,
 ) -> tuple[np.ndarray, dict[float, np.ndarray], tuple[int, int, int]]:
     """Point forecast and Gaussian predictive quantiles of ARIMA(p,1,q) on log incidence.
 
@@ -433,8 +456,17 @@ def arima_native_quantiles(
     level to ``expm1(mean + z se)`` clipped at zero, and the selected order.
     The quantiles are exact for the fitted Gaussian model on the
     ``log(1 + y)`` scale, because quantiles are equivariant under monotone maps.
+    If ``fit_info`` is a dictionary, it receives the selected order
+    (``order``, as "p-d-q"), whether the optimizer of the selected fit reports
+    convergence (``converged``), and the number of candidate orders whose
+    optimizer did not converge (``nonconverged_candidates``); the forecasts do
+    not depend on it.
     """
-    fit, order, _, _ = fit_best_arima_logdiff(increments)
+    fit, order, _, n_nonconverged = fit_best_arima_logdiff(increments)
+    if fit_info is not None:
+        fit_info["order"] = "-".join(str(int(v)) for v in order)
+        fit_info["converged"] = arima_optimizer_converged(fit)
+        fit_info["nonconverged_candidates"] = int(n_nonconverged)
     fc = fit.get_forecast(steps=steps)
     mean = np.asarray(fc.predicted_mean, dtype=float).reshape(-1)
     se = np.asarray(fc.se_mean, dtype=float).reshape(-1)
@@ -471,22 +503,36 @@ def forecast_origin_probabilistic(
     tuned: tuple[int, int],
     n_paths: int,
     rng: np.random.Generator,
+    comparator_window: int | None = None,
+    diagnostics: dict[str, object] | None = None,
 ) -> dict[str, dict[str, np.ndarray]]:
     """All base forecasts of one origin from a (possibly full) raw frame.
 
     The only access to ``raw_df`` is through ``truncate_raw``. Output: for each
     outcome, the DynaSIR point forecast and VAR-MC quantiles, the ARIMA point
     forecast and native quantiles, and the two incidence-persistence point
-    forecasts, each of shape (H,).
+    forecasts, each of shape (H,). The ARIMA comparator is fitted to the
+    series smoothed with ``comparator_window``; ``None`` (the default) uses
+    the tuned DynaSIR window, so that both forecast the same series.
+
+    If ``diagnostics`` is a dictionary, it receives the fit status of the
+    origin: the Stage 2 path (``var_path``), whether the Monte Carlo draws used
+    the eigen fallback for the innovation covariance (``cov_psd_fallback``),
+    and, under each outcome key, the ARIMA fit information of
+    ``arima_native_quantiles``. The forecasts do not depend on it.
     """
     raw_tr = truncate_raw(raw_df, t0)
     window, max_lag = int(tuned[0]), int(tuned[1])
+    cmp_window = window if comparator_window is None else int(comparator_window)
     df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, TUNED_VARIANT, window)
     sim = simulate_incident_paths(df_tr, fit_df, spec, TUNED_VARIANT, max_lag, n_paths, rng)
+    if diagnostics is not None:
+        diagnostics["var_path"] = str(sim["var_path"])
+        diagnostics["cov_psd_fallback"] = bool(sim["cov_psd_fallback"])
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
-        fit_ref = DataContainer(raw_tr, window=window).data[["C", "D", "I", "R", "N"]].dropna()
+        fit_ref = DataContainer(raw_tr, window=cmp_window).data[["C", "D", "I", "R", "N"]].dropna()
 
     raw_inc = {
         "cases": raw_tr["C"].astype(float).diff().to_numpy()[1:],
@@ -502,7 +548,10 @@ def forecast_origin_probabilistic(
 
         cum = fit_ref[col].astype(float).to_numpy()
         train_inc = np.maximum(np.nan_to_num(np.diff(cum), nan=0.0, posinf=0.0, neginf=0.0), 0.0)
-        a_point, a_q, _ = arima_native_quantiles(train_inc, spec.horizon)
+        arima_info: dict[str, object] = {}
+        a_point, a_q, _ = arima_native_quantiles(train_inc, spec.horizon, fit_info=arima_info)
+        if diagnostics is not None:
+            diagnostics[outcome] = arima_info
         res["arima_point"] = a_point
         for lv in QUANTILE_LEVELS:
             res[f"arima_{_qname(lv)}"] = a_q[lv]

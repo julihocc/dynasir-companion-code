@@ -52,6 +52,13 @@ converged, and the number of non-converged ARIMA candidate orders.
 differentials, scale errors, and calibrated intervals must be finite; a
 missing or infinite value stops the run instead of entering a mean or a test.
 
+Reproducibility. ``--stage render`` rebuilds every derived artifact from the
+committed model-fit CSVs without fitting: the LaTeX macros reproduce exactly,
+and the derived CSVs agree up to floating-point rounding in the last digits,
+because BLAS kernels differ between CPUs. A refit (``--stage all``) also
+repeats the ARIMA likelihood optimization, whose result can differ across CPUs
+by about 1e-5 relative; the tests use the tolerances of Issue `#12`.
+
 Symbols: ``K`` is the number of rolling origins, ``H`` the forecast horizon,
 ``M`` the number of Monte Carlo replicates.
 

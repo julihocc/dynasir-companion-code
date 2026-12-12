@@ -1,7 +1,9 @@
 """Offline tests for the cross-dataset validation panel (#13).
 
 Covered: the dataset registry and the reporting-completeness rule that
-selects the countries; the shared split and origin grid; regeneration of
+selects the countries; the frozen WHO FluNet extract, its integrity check, and
+the influenza series and seasons of the second pathogen; validation selection
+without deaths; the shared split and origin grid; regeneration of
 every derived CSV and of the LaTeX macros from the three committed model-fit
 tables; reproduction of committed rows at one origin; causality of the point
 and interval forecasts on a country series; per-dataset calibration; the
@@ -26,6 +28,7 @@ SCRIPT_DIR = REPO_ROOT / "src" / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import frozen_flunet_loader as ffl  # noqa: E402
 import panel_benchmark as pb  # noqa: E402
 import probabilistic_rolling_benchmark as prb  # noqa: E402
 import rolling_origin_benchmark as rob  # noqa: E402
@@ -45,6 +48,10 @@ def frames(inputs) -> dict[str, pd.DataFrame]:
 
 def _country_ids() -> list[str]:
     return [ds.dataset_id for ds in pb.datasets_in_group("country")]
+
+
+def _covid_ids() -> list[str]:
+    return [ds.dataset_id for ds in pb.PANEL_DATASETS.values() if ds.pathogen == "COVID-19"]
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +81,24 @@ def test_registry_holds_six_countries_and_the_global_contrast() -> None:
         ):
             assert getattr(ds.spec, field) == getattr(reference, field), (ds.dataset_id, field)
     assert reference.w_ref == 1 and reference.end_date == pb.COVID_WINDOW_END
+    # The second pathogen: influenza, last in the registry (the COVID-19 seeds do
+    # not move), one outcome, and the weekly configuration on its own seasons.
+    pathogen = pb.datasets_in_group("pathogen")
+    assert [ds.dataset_id for ds in pathogen] == ["flu_usa"]
+    flu = pathogen[0]
+    assert list(pb.PANEL_DATASETS)[-1] == "flu_usa"
+    assert flu.pathogen == "Influenza" and flu.outcomes == ("cases",)
+    assert all(ds.outcomes == pb.OUTCOMES for ds in covid)
+    for field in (
+        "freq", "w_ref", "recovery_lag", "horizon", "stride_steps", "overlap_lag_q",
+        "w_grid", "max_lag_grid", "recent_mean_steps", "season_steps",
+    ):
+        assert getattr(flu.spec, field) == getattr(reference, field), field
+    assert (flu.spec.train_end, flu.spec.val_end, flu.spec.end_date) == (
+        pb.FLU_TRAIN_END,
+        pb.FLU_VAL_END,
+        pb.FLU_WINDOW_END,
+    )
 
 
 def test_reporting_completeness_rule_on_synthetic_series() -> None:
@@ -88,6 +113,102 @@ def test_reporting_completeness_rule_on_synthetic_series() -> None:
     assert not pb.is_reporting_complete(stats)
     assert pb.is_reporting_complete({"zero_case_share": 0.1, "zero_death_share": 0.0})
     assert not pb.is_reporting_complete({"zero_case_share": 0.0, "zero_death_share": 0.11})
+    # A dataset without deaths is judged on cases alone.
+    cases_only = pb.reporting_completeness(raw, idx[9].strftime("%Y-%m-%d"), ("cases",))
+    assert cases_only["zero_case_share"] == 0.0 and np.isnan(cases_only["zero_death_share"])
+    assert pb.is_reporting_complete(cases_only)
+    assert not pb.is_reporting_complete({"zero_case_share": float("nan"), "zero_death_share": float("nan")})
+
+
+# ---------------------------------------------------------------------------
+# Second pathogen: the frozen FluNet extract and the influenza series
+# ---------------------------------------------------------------------------
+
+
+def test_frozen_flunet_extract_matches_its_manifest(tmp_path) -> None:
+    manifest = ffl.verify_frozen_integrity()
+    meta = manifest["files"][ffl.FROZEN_CSV_NAME]
+    assert manifest["api_filter"] == ffl.COUNTRY_FILTER
+    assert manifest["source_url"].startswith(ffl.API_BASE_URL)
+    assert len(manifest["upstream_sha256"]) == 64
+    records = ffl.load_flunet_records()
+    assert len(records) == int(meta["rows"]) == int(manifest["upstream_records"])
+    assert list(records.columns) == meta["columns"]
+    assert set(records["COUNTRY_CODE"]) == {"USA"}
+    assert not records.duplicated(["ISO_WEEKSTARTDATE", "ORIGIN_SOURCE"]).any()
+    # A modified copy fails the check.
+    (tmp_path / ffl.FROZEN_CSV_NAME).write_bytes(
+        (ffl.FROZEN_DIR / ffl.FROZEN_CSV_NAME).read_bytes().replace(b"USA", b"USB", 1)
+    )
+    (tmp_path / ffl.MANIFEST_PATH.name).write_text(ffl.MANIFEST_PATH.read_text(encoding="utf-8"))
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        ffl.verify_frozen_integrity(tmp_path / ffl.MANIFEST_PATH.name)
+
+
+def test_flunet_two_source_switch_is_a_level_shift() -> None:
+    """The reason the influenza window starts in October 2015."""
+    rec = ffl.load_flunet_records()
+    switch = pd.Timestamp(ffl.TWO_SOURCE_START)
+    before = rec[rec["ISO_WEEKSTARTDATE"] == switch - pd.Timedelta(weeks=1)]
+    after = rec[rec["ISO_WEEKSTARTDATE"] == switch]
+    assert list(before["ORIGIN_SOURCE"]) == ["NOTDEFINED"]
+    assert sorted(after["ORIGIN_SOURCE"]) == list(ffl.TWO_SOURCES)
+    ratio = after["SPEC_PROCESSED_NB"].sum() / before["SPEC_PROCESSED_NB"].sum()
+    assert 1.8 < ratio < 2.4
+    assert set(rec.loc[rec["ISO_WEEKSTARTDATE"] < switch, "ORIGIN_SOURCE"]) == {"NOTDEFINED"}
+    with pytest.raises(ValueError, match="two origin sources"):
+        ffl.weekly_positives(rec, "2015-10-04", "2016-01-03")
+
+
+def test_influenza_series_and_seasons() -> None:
+    ds = pb.PANEL_DATASETS["flu_usa"]
+    raw = pb.load_panel_series(ds)
+    weekly = ffl.weekly_positives(ffl.load_flunet_records(), pb.FLU_WINDOW_START, pb.FLU_WINDOW_END)
+    assert list(raw.columns) == ["C", "D", "N"]
+    assert raw.index[0] == pd.Timestamp(pb.FLU_WINDOW_START)
+    assert raw.index[-1] == pd.Timestamp(pb.FLU_WINDOW_END)
+    assert (raw.index.dayofweek == 6).all() and (np.diff(raw.index.asi8) == 7 * 86_400 * 10**9).all()
+    assert len(raw) == 208 and (weekly["n_sources"] == 2).all()
+    np.testing.assert_array_equal(np.diff(raw["C"].to_numpy()), weekly["positives"].to_numpy()[1:])
+    assert raw["C"].iloc[0] == weekly["positives"].iloc[0]
+    assert (weekly["positives"] > 0).all()
+    assert (raw["D"] == 0.0).all()
+    assert raw["N"].nunique() == 1 and raw["N"].iloc[0] == ffl.owid_population()
+    assert raw["C"].iloc[-1] / raw["N"].iloc[-1] < 0.003  # S/N stays above 0.997
+    # Season boundaries are the Sundays of ISO week 39.
+    for boundary in (pb.FLU_TRAIN_END, pb.FLU_VAL_END, pb.FLU_WINDOW_END):
+        assert pd.Timestamp(boundary).isocalendar()[1:] == (39, 7)
+    val, test = pb.panel_origins(ds, raw)
+    assert (len(val), len(test)) == (49, 49)
+    step = pd.Timedelta(weeks=ds.spec.horizon)
+    assert val[0] == pd.Timestamp(pb.FLU_TRAIN_END) and max(val) + step <= pd.Timestamp(pb.FLU_VAL_END)
+    assert test[0] == pd.Timestamp(pb.FLU_VAL_END) and max(test) + step == raw.index[-1]
+    # Each split holds one season peak: 2017-18 in validation, 2018-19 in test.
+    pos = weekly["positives"]
+    assert pd.Timestamp(pb.FLU_TRAIN_END) < pos.loc[pb.FLU_TRAIN_END:pb.FLU_VAL_END].idxmax() < pd.Timestamp("2018-03-01")
+    assert pd.Timestamp(pb.FLU_VAL_END) < pos.loc[pb.FLU_VAL_END:].idxmax() < pd.Timestamp("2019-04-01")
+
+
+def test_validation_selection_without_deaths() -> None:
+    spec = pb.PANEL_DATASETS["flu_usa"].spec
+    rows = []
+    for variant in ("stickbreaking_log_alpha", "stock_indep_logit"):
+        for w, ml, sm_c, sm_d in ((1, 1, 30.0, 0.0), (2, 1, 20.0, 200.0), (1, 2, 20.0, 200.0), (3, 6, 25.0, 0.0)):
+            rows.append(
+                {
+                    "variant": variant, "window": w, "max_lag": ml,
+                    "val_mean_smape_raw": 0.5 * (sm_c + sm_d), "val_mean_smape_raw_cases": sm_c,
+                    "val_mean_smape_raw_deaths": sm_d, "val_mean_smape_smooth": 0.5 * (sm_c + sm_d),
+                    "val_mean_smape_smooth_cases": sm_c, "val_mean_smape_smooth_deaths": sm_d,
+                    "val_mean_mae_raw_deaths": 1.0, "is_selected": (w, ml) == (1, 1),
+                }
+            )
+    grid, params = pb.select_on_cases(pd.DataFrame(rows), spec)
+    # Lowest case sMAPE, then the smaller lag bound: (1, 2) ties (2, 1) on sMAPE and loses on lag.
+    assert params == {"stickbreaking_log_alpha": (2, 1), "stock_indep_logit": (2, 1)}
+    assert int(grid["is_selected"].sum()) == 2
+    assert grid[[c for c in grid.columns if c.endswith("_deaths")]].isna().all().all()
+    np.testing.assert_array_equal(grid["val_mean_smape_raw"], grid["val_mean_smape_raw_cases"])
 
 
 def test_inventory_applies_the_rule_to_every_pinned_country(inputs, frames) -> None:
@@ -157,15 +278,24 @@ def test_model_fit_tables_are_complete(inputs) -> None:
         assert set(p_sub["model_key"]) == set(rob.model_keys_for(ds.spec))
         assert p_sub.groupby("model_key").size().eq(len(test)).all()
         b_sub = base_df[base_df["cadence"] == ds_id]
-        expected = (len(val) + len(test)) * ds.spec.horizon * len(pb.OUTCOMES)
+        expected = (len(val) + len(test)) * ds.spec.horizon * len(ds.outcomes)
         assert len(b_sub) == expected
+        assert set(b_sub["outcome"]) == set(ds.outcomes)
         assert set(b_sub["target_type"]) == {"raw"}
         assert (pd.to_datetime(b_sub["target_date"]) > pd.to_datetime(b_sub["t_stop"])).all()
     numeric = base_df.select_dtypes(include=[float])
     assert np.isfinite(numeric.to_numpy()).all()
     assert (base_df["y_obs"] >= 0.0).all()
-    for col in ("smape_cases", "smape_deaths", "mae_cases", "mae_deaths"):
+    with_deaths = point_df["dataset"].isin(_covid_ids())
+    for col in ("smape_cases", "mae_cases"):
         assert np.isfinite(point_df[col].to_numpy(dtype=float)).all()
+    for col in ("smape_deaths", "mae_deaths"):
+        assert np.isfinite(point_df.loc[with_deaths, col].to_numpy(dtype=float)).all()
+        assert point_df.loc[~with_deaths, col].isna().all()
+    # Influenza: selection used new cases alone, and the death columns are empty.
+    flu_grid = val_grid[val_grid["dataset"] == "flu_usa"]
+    assert flu_grid[[c for c in flu_grid.columns if c.endswith("_deaths")]].isna().all().all()
+    np.testing.assert_array_equal(flu_grid["val_mean_smape_raw"], flu_grid["val_mean_smape_raw_cases"])
 
 
 # Cross-platform tolerances. Rendering from the committed model-fit CSVs does
@@ -211,14 +341,13 @@ def test_derived_csvs_and_latex_regenerate_from_committed_inputs(inputs, frames)
     assert pb.FIG_PATH.is_file() and pb.FIG_PATH.stat().st_size > 50_000
 
 
-def test_committed_rows_are_reproduced_at_one_origin(inputs) -> None:
+@pytest.mark.parametrize(("ds_id", "o_idx"), [("covid_mex", 5), ("flu_usa", 20)])
+def test_committed_rows_are_reproduced_at_one_origin(inputs, ds_id, o_idx) -> None:
     """A fresh run of one held-out origin reproduces its committed point and base rows."""
     val_grid, point_df, base_df = inputs
-    ds_id = "covid_mex"
     ds = pb.PANEL_DATASETS[ds_id]
     raw = pb.load_panel_series(ds)
     _, test = pb.panel_origins(ds, raw)
-    o_idx = 5
     t0_str = test[o_idx].strftime("%Y-%m-%d")
     best = pb.tuned_params_from_grid(val_grid)[ds_id]
     task = (ds_id, "test", o_idx, t0_str, raw, best, pb.M_REPLICATES)
@@ -237,7 +366,7 @@ def test_committed_rows_are_reproduced_at_one_origin(inputs) -> None:
                 float(ref_p.loc[model_key, col]),
                 rtol=tol,
                 err_msg=f"{model_key}.{col}",
-            )
+            )  # NaN equals NaN here: influenza has no death scores
 
     keys = ["outcome", "horizon_step"]
     got_b = pd.DataFrame(base_rows).sort_values(keys).reset_index(drop=True)
@@ -252,7 +381,7 @@ def test_committed_rows_are_reproduced_at_one_origin(inputs) -> None:
     )
     assert list(got_b["t_stop"]) == list(ref_b["t_stop"])
     value_cols = [c for c in ref_b.columns if c.endswith("_point") or "_q" in c or c == "y_obs"]
-    assert len(value_cols) > 15
+    assert len(value_cols) > 15 and len(got_b) == ds.spec.horizon * len(ds.outcomes)
     for col in value_cols:
         tol = OPTIMIZER_REL_TOL if col.startswith("arima_") else REFIT_REL_TOL
         np.testing.assert_allclose(
@@ -268,6 +397,7 @@ def test_committed_rows_are_reproduced_at_one_origin(inputs) -> None:
     assert pb._panel_seed(ds_id, "test", o_idx) != pb._panel_seed(ds_id, "test", o_idx + 1)
     assert pb._panel_seed(ds_id, "test", o_idx) != pb._panel_seed(ds_id, "validation", o_idx)
     assert pb._panel_seed(ds_id, "test", o_idx) != pb._panel_seed("covid_bra", "test", o_idx)
+    assert pb._panel_seed("covid_world", "test", o_idx)[1] == 6  # unchanged by the pathogen
 
 
 def test_point_and_interval_forecasts_ignore_post_origin_data(inputs) -> None:
@@ -322,13 +452,17 @@ def test_comparator_window_defaults_to_the_tuned_window() -> None:
 def test_point_summary_matches_the_per_origin_table(inputs, frames) -> None:
     point_df = inputs[1]
     summary = frames["point_summary"].set_index(["dataset", "model_key"])
-    for ds_id in pb.PANEL_DATASETS:
+    for ds_id, ds in pb.PANEL_DATASETS.items():
         assert summary.loc[(ds_id, pb.SCALE_MODEL), "rel_mae_cases"] == pytest.approx(1.0)
-        assert summary.loc[(ds_id, pb.SCALE_MODEL), "rel_mae_deaths"] == pytest.approx(1.0)
         sub = point_df[(point_df["dataset"] == ds_id) & (point_df["model_key"] == pb.POINT_REFERENCE)]
         row = summary.loc[(ds_id, pb.POINT_REFERENCE)]
         assert row["mean_smape_cases"] == pytest.approx(sub["smape_cases"].mean())
-        assert row["median_smape_deaths"] == pytest.approx(sub["smape_deaths"].median())
+        if "deaths" in ds.outcomes:
+            assert summary.loc[(ds_id, pb.SCALE_MODEL), "rel_mae_deaths"] == pytest.approx(1.0)
+            assert row["median_smape_deaths"] == pytest.approx(sub["smape_deaths"].median())
+        else:
+            death_cols = [c for c in summary.columns if c.endswith("_deaths") or "_deaths_" in c]
+            assert summary.loc[ds_id][death_cols].isna().all().all()
         assert row["mean_smape_cases_ci_lo"] <= row["mean_smape_cases"] <= row["mean_smape_cases_ci_hi"]
         ranks = frames["point_summary"][frames["point_summary"]["dataset"] == ds_id]
         assert ranks["rank_smape_cases"].min() == 1
@@ -350,18 +484,25 @@ def test_intervals_are_calibrated_within_each_dataset(inputs, frames) -> None:
 
 
 def test_paired_families_holm_and_pooled_differential(inputs, frames) -> None:
-    n_ds = len(pb.PANEL_DATASETS)
+    n_covid = len(_covid_ids())
     for key, comparators, n_metrics in (
         ("point_paired", pb.POINT_COMPARATORS, len(pb.POINT_METRICS)),
         ("interval_paired", pb.INTERVAL_COMPARATORS, len(pb.INTERVAL_METRICS)),
     ):
         df = frames[key]
+        assert set(df["family"]) == set(pb.PAIRED_FAMILIES)
         pooled = df[df["family"] == "pooled"]
         per_ds = df[df["family"] == "per_dataset"]
+        pathogen = df[df["family"] == "pathogen"]
         assert len(pooled) == len(comparators) * n_metrics
-        assert len(per_ds) == len(comparators) * n_metrics * n_ds
+        assert len(per_ds) == len(comparators) * n_metrics * n_covid
+        assert set(per_ds["dataset"]) == set(_covid_ids())
+        # The influenza tests (new cases only) are their own Holm family.
+        assert set(pathogen["dataset"]) == {"flu_usa"}
+        assert len(pathogen) == len(comparators)
+        assert all(m.endswith("_cases") for m in pathogen["metric"])
         assert set(pooled["dataset"]) == {pb.POOLED_ID}
-        for fam in (pooled, per_ds):
+        for fam in (pooled, per_ds, pathogen):
             np.testing.assert_allclose(
                 fam["dm_p_holm"].to_numpy(dtype=float),
                 rob.holm_adjust(fam["dm_p"].to_numpy(dtype=float)),

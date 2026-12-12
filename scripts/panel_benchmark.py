@@ -13,7 +13,11 @@ Datasets.
   South Africa is in the pinned panel but fails the reporting-completeness
   rule below and is listed in the dataset inventory as excluded.
 - The global aggregate (``OWID_WRL``) on the same window, as a contrast.
-- A second pathogen (see ``SECOND_PATHOGEN``), if registered.
+- A second pathogen: seasonal influenza in the United States, weekly counts of
+  laboratory-confirmed positives from WHO FluNet (``flunet_usa_raw.csv``,
+  frozen by ``flunet_snapshot.py``). FluNet records no deaths, so the
+  influenza dataset has one outcome (new cases, that is, new positives); see
+  the influenza protocol below.
 
 Protocol for the COVID-19 datasets. Complete Monday-to-Sunday weeks
 (``W-SUN``) of cumulative cases and deaths through 2023-04-30, the last
@@ -35,6 +39,24 @@ the end of the window and so include the held-out test weeks: the rule reads
 reporting information from the test period, although it measures reporting
 completeness and not forecast accuracy. Counting only the weeks up to the
 validation boundary, South Africa would pass (the manuscript says so).
+
+Protocol for the influenza dataset. The same weekly configuration (``H = 4``,
+``w_ref = 1``, recovery lag of two weeks, the same grids), on the ISO weeks
+from the week ending 2015-10-11 (the first week in which the United States
+reports two origin sources to FluNet) to the week ending 2019-09-29 (ISO week
+2019-W39, before COVID-19 disrupted influenza circulation and testing). The
+split follows influenza seasons (ISO week 40 to week 39) instead of 60/20/20:
+training covers the 2015-16 and 2016-17 seasons, validation the 2017-18
+season, and the held-out test the 2018-19 season, so that validation and test
+each contain one complete season. A one-week recovery lag would make the
+removal rate identically one (each week's positives leave the infectious pool
+the next week), the degeneracy that ruled out the annual measles series; the
+two-week lag of the COVID-19 protocol avoids it. With no deaths, ``D = 0``;
+the death rate is then constant at its lower clip and is held out of the VAR,
+validation selects the (window, lag bound) on new cases alone, and only new
+cases are scored. The influenza tests form their own Holm family, separate
+from the COVID-19 families, so adding the pathogen leaves every COVID-19 result
+unchanged.
 
 Per origin the script computes (i) every point model of
 ``rolling_origin_benchmark.forecast_all_models`` on the held-out origins and
@@ -109,6 +131,7 @@ from benchmark_static_vs_dynamic import (  # noqa: E402
     _backward_increments,
     _compute_metrics,
 )
+from frozen_flunet_loader import load_frozen_flunet  # noqa: E402
 from frozen_owid_loader import load_frozen_owid  # noqa: E402
 from rolling_origin_benchmark import CadenceSpec  # noqa: E402
 
@@ -140,6 +163,13 @@ COVID_TRAIN_END = "2022-01-02"
 COVID_VAL_END = "2022-08-28"
 MAX_ZERO_WEEK_SHARE = 0.10
 
+# Influenza protocol (second pathogen): United States, WHO FluNet, ISO weeks
+# indexed by their Sunday. Seasons run from ISO week 40 to ISO week 39.
+FLU_WINDOW_START = "2015-10-11"  # first ISO week with two FluNet origin sources
+FLU_WINDOW_END = "2019-09-29"  # ISO week 2019-W39, end of the 2018-19 season
+FLU_TRAIN_END = "2017-10-01"  # ISO week 2017-W39, end of the 2016-17 season
+FLU_VAL_END = "2018-09-30"  # ISO week 2018-W39, end of the 2017-18 season
+
 
 # ---------------------------------------------------------------------------
 # Dataset registry
@@ -158,6 +188,7 @@ class PanelDataset:
     source: str  # key of ``_LOADERS``
     pathogen: str
     spec: CadenceSpec
+    outcomes: tuple[str, ...] = OUTCOMES  # outcomes the dataset records and is scored on
 
 
 def _covid_weekly_spec(dataset_id: str, iso_code: str, label: str) -> CadenceSpec:
@@ -177,6 +208,30 @@ def _covid_weekly_spec(dataset_id: str, iso_code: str, label: str) -> CadenceSpe
         w_grid=(1, 2, 3),
         max_lag_grid=(1, 2, 3, 4, 6),
         label=label,
+        horizon_unit="w",
+        recent_mean_steps=4,
+        season_steps=0,
+    )
+
+
+def _flu_weekly_spec() -> CadenceSpec:
+    """Weekly COVID-19 configuration on the influenza seasons (see the module docstring)."""
+    return CadenceSpec(
+        cadence_id="flu_usa",
+        iso_code="USA",
+        loader_cadence="flunet_weekly",
+        end_date=FLU_WINDOW_END,
+        freq="W-SUN",
+        w_ref=1,
+        recovery_lag=2,
+        horizon=4,
+        stride_steps=1,
+        overlap_lag_q=3,
+        train_end=FLU_TRAIN_END,
+        val_end=FLU_VAL_END,
+        w_grid=(1, 2, 3),
+        max_lag_grid=(1, 2, 3, 4, 6),
+        label="Influenza, United States",
         horizon_unit="w",
         recent_mean_steps=4,
         season_steps=0,
@@ -223,6 +278,18 @@ def _build_registry() -> dict[str, PanelDataset]:
         pathogen="COVID-19",
         spec=_covid_weekly_spec("covid_world", "OWID_WRL", "World (aggregate)"),
     )
+    # Appended last so that the seeds of the COVID-19 datasets do not change.
+    reg["flu_usa"] = PanelDataset(
+        dataset_id="flu_usa",
+        group="pathogen",
+        label="Influenza, United States",
+        tag="Flu",
+        iso_code="USA",
+        source="flunet_weekly",
+        pathogen="Influenza",
+        spec=_flu_weekly_spec(),
+        outcomes=("cases",),
+    )
     return reg
 
 
@@ -242,7 +309,11 @@ def _load_owid_covid_weekly(ds: PanelDataset) -> pd.DataFrame:
     )
 
 
-_LOADERS = {"owid_covid_weekly": _load_owid_covid_weekly}
+def _load_flunet_weekly(ds: PanelDataset) -> pd.DataFrame:
+    return load_frozen_flunet(start=FLU_WINDOW_START, end=FLU_WINDOW_END, verify=True)
+
+
+_LOADERS = {"owid_covid_weekly": _load_owid_covid_weekly, "flunet_weekly": _load_flunet_weekly}
 
 
 def load_panel_series(ds: PanelDataset) -> pd.DataFrame:
@@ -250,28 +321,40 @@ def load_panel_series(ds: PanelDataset) -> pd.DataFrame:
     return _LOADERS[ds.source](ds)
 
 
-def reporting_completeness(raw_df: pd.DataFrame, train_end: str) -> dict[str, float]:
+def reporting_completeness(
+    raw_df: pd.DataFrame, train_end: str, outcomes: tuple[str, ...] = OUTCOMES
+) -> dict[str, float]:
     """Share of post-training periods with zero (or negative) reported increments.
 
-    Input: a cumulative ``[C, D]`` frame and the training boundary. Output:
-    the number of periods after the boundary and the shares of them with a
-    non-positive increment of cases and of deaths.
+    Input: a cumulative ``[C, D]`` frame, the training boundary, and the
+    outcomes the dataset records. Output: the number of periods after the
+    boundary and the shares of them with a non-positive increment of cases and
+    of deaths (``nan`` for an outcome the dataset does not record).
     """
     inc = raw_df[["C", "D"]].astype(float).diff()
     post = inc.loc[inc.index > pd.Timestamp(train_end)]
     n_post = int(len(post))
+
+    def share(col: str, outcome: str) -> float:
+        if not n_post or outcome not in outcomes:
+            return math.nan
+        return float((post[col] <= 0.0).mean())
+
     return {
         "n_post_train": n_post,
-        "zero_case_share": float((post["C"] <= 0.0).mean()) if n_post else math.nan,
-        "zero_death_share": float((post["D"] <= 0.0).mean()) if n_post else math.nan,
+        "zero_case_share": share("C", "cases"),
+        "zero_death_share": share("D", "deaths"),
     }
 
 
 def is_reporting_complete(stats: dict[str, float]) -> bool:
-    return bool(
-        stats["zero_case_share"] <= MAX_ZERO_WEEK_SHARE
-        and stats["zero_death_share"] <= MAX_ZERO_WEEK_SHARE
-    )
+    """True if every recorded outcome has at most ``MAX_ZERO_WEEK_SHARE`` non-positive weeks."""
+    shares = [
+        float(stats[key])
+        for key in ("zero_case_share", "zero_death_share")
+        if not math.isnan(float(stats[key]))
+    ]
+    return bool(shares) and all(s <= MAX_ZERO_WEEK_SHARE for s in shares)
 
 
 # ---------------------------------------------------------------------------
@@ -361,10 +444,11 @@ def run_panel_origin(
             _assert_same_forecast("ARIMA point", preds["arima"][pos], fc[outcome]["arima_point"], where)
             for pkey in ("persist_last", "persist_mean"):
                 _assert_same_forecast(pkey, preds[pkey][pos], fc[outcome][f"{pkey}_point"], where)
+        no_deaths = {"mae": math.nan, "rmse": math.nan, "smape": math.nan}
         for model_key in rob.model_keys_for(spec):
             _, _, pred_c, pred_d, info = preds[model_key]
             mc = _compute_metrics(obs["cases"], pred_c)
-            md = _compute_metrics(obs["deaths"], pred_d)
+            md = _compute_metrics(obs["deaths"], pred_d) if "deaths" in ds.outcomes else no_deaths
             point_rows.append(
                 {
                     "dataset": ds_id,
@@ -390,7 +474,7 @@ def run_panel_origin(
             )
 
     base_rows: list[dict[str, object]] = []
-    for outcome in OUTCOMES:
+    for outcome in ds.outcomes:
         for h_idx in range(spec.horizon):
             row: dict[str, object] = {
                 "cadence": ds_id,
@@ -415,13 +499,45 @@ def run_panel_origin(
     return point_rows, base_rows
 
 
+def select_on_cases(
+    grid: pd.DataFrame, spec: CadenceSpec
+) -> tuple[pd.DataFrame, dict[str, tuple[int, int]]]:
+    """Validation selection on new cases alone, for a dataset that records no deaths.
+
+    The harness selects on the mean of the case and death sMAPE. Without
+    deaths the death columns carry no information, so they are blanked, the
+    two composite columns are set to their case values, and the (window, lag
+    bound) is re-selected per variant with the harness's tie-break (lowest
+    sMAPE, then smaller lag bound, then window closest to ``w_ref``).
+    """
+    out = grid.copy()
+    death_cols = [c for c in out.columns if c.endswith("_deaths")]
+    out[death_cols] = np.nan
+    out["val_mean_smape_raw"] = out["val_mean_smape_raw_cases"]
+    out["val_mean_smape_smooth"] = out["val_mean_smape_smooth_cases"]
+    out["is_selected"] = False
+    params: dict[str, tuple[int, int]] = {}
+    for variant in out["variant"].drop_duplicates():
+        grp = out[out["variant"] == variant].copy()
+        grp["_w_dist"] = (grp["window"] - spec.w_ref).abs()
+        best_idx = grp.sort_values(
+            by=["val_mean_smape_raw", "max_lag", "_w_dist", "window"], kind="stable"
+        ).index[0]
+        out.loc[best_idx, "is_selected"] = True
+        params[str(variant)] = (int(out.loc[best_idx, "window"]), int(out.loc[best_idx, "max_lag"]))
+    return out, params
+
+
 def _validation_task(ds_id: str) -> tuple[pd.DataFrame, dict[str, tuple[int, int]]]:
     rob.silence_third_party_noise()
     ds = PANEL_DATASETS[ds_id]
     raw_df = load_panel_series(ds)
     val_origins, _ = panel_origins(ds, raw_df)
     df_ref = rob.preprocess_data(raw_df, window=ds.spec.w_ref, frequency=ds.spec.freq).copy()
-    return rob.run_validation_grid(ds.spec, raw_df, df_ref, val_origins)
+    grid, params = rob.run_validation_grid(ds.spec, raw_df, df_ref, val_origins)
+    if "deaths" not in ds.outcomes:
+        grid, params = select_on_cases(grid, ds.spec)
+    return grid, params
 
 
 def run_validation(workers: int) -> tuple[pd.DataFrame, dict[str, dict[str, tuple[int, int]]]]:
@@ -553,7 +669,7 @@ def build_dataset_inventory(val_grid_df: pd.DataFrame) -> pd.DataFrame:
     for ds in _candidate_datasets():
         raw_df = load_panel_series(ds)
         spec = ds.spec
-        stats = reporting_completeness(raw_df, spec.train_end)
+        stats = reporting_completeness(raw_df, spec.train_end, ds.outcomes)
         complete = is_reporting_complete(stats)
         if ds.source == "owid_covid_weekly" and ds.iso_code != "OWID_WRL" and complete:
             passing.append(ds.iso_code)
@@ -561,6 +677,7 @@ def build_dataset_inventory(val_grid_df: pd.DataFrame) -> pd.DataFrame:
         inc = raw_df[["C", "D"]].astype(float).diff()
         test_inc = inc.loc[inc.index > test_origins[0]]
         evaluated = ds.dataset_id in PANEL_DATASETS
+        has_deaths = "deaths" in ds.outcomes
         row: dict[str, object] = {
             "dataset": ds.dataset_id,
             "group": ds.group,
@@ -580,9 +697,9 @@ def build_dataset_inventory(val_grid_df: pd.DataFrame) -> pd.DataFrame:
             "first_test_origin": test_origins[0].strftime("%Y-%m-%d"),
             "last_test_origin": test_origins[-1].strftime("%Y-%m-%d"),
             "total_cases": float(raw_df["C"].iloc[-1]),
-            "total_deaths": float(raw_df["D"].iloc[-1]),
+            "total_deaths": float(raw_df["D"].iloc[-1]) if has_deaths else math.nan,
             "test_cases": float(test_inc["C"].sum()),
-            "test_deaths": float(test_inc["D"].sum()),
+            "test_deaths": float(test_inc["D"].sum()) if has_deaths else math.nan,
             "n_post_train": int(stats["n_post_train"]),
             "zero_case_share_pct": float(stats["zero_case_share"] * 100.0),
             "zero_death_share_pct": float(stats["zero_death_share"] * 100.0),
@@ -624,10 +741,12 @@ def summarize_point(point_df: pd.DataFrame) -> pd.DataFrame:
 
     ``rel_mae_*`` is the mean absolute error divided by the mean absolute
     error of last-observed incidence persistence on the same origins, so that
-    datasets with different count scales can be compared.
+    datasets with different count scales can be compared. An outcome that a
+    dataset does not record is left empty (``nan``).
     """
     rows: list[dict[str, object]] = []
     for ds_id in PANEL_DATASETS:
+        ds_outcomes = PANEL_DATASETS[ds_id].outcomes
         sub = point_df[point_df["dataset"] == ds_id]
         scale = sub[sub["model_key"] == SCALE_MODEL]
         for model_key in rob.model_keys_for(PANEL_DATASETS[ds_id].spec):
@@ -642,6 +761,17 @@ def summarize_point(point_df: pd.DataFrame) -> pd.DataFrame:
                 "block_len": int(rob.default_block_length(len(grp))),
             }
             for outcome in OUTCOMES:
+                if outcome not in ds_outcomes:
+                    for name in (
+                        f"mean_smape_{outcome}",
+                        f"median_smape_{outcome}",
+                        f"mean_smape_{outcome}_ci_lo",
+                        f"mean_smape_{outcome}_ci_hi",
+                        f"mean_mae_{outcome}",
+                        f"rel_mae_{outcome}",
+                    ):
+                        row[name] = math.nan
+                    continue
                 sm = grp[f"smape_{outcome}"].to_numpy(dtype=float)
                 lo, hi = rob.moving_block_bootstrap_ci(sm)
                 row[f"mean_smape_{outcome}"] = float(sm.mean())
@@ -663,7 +793,7 @@ def summarize_point(point_df: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(rows)
     for outcome in OUTCOMES:
         out[f"rank_smape_{outcome}"] = (
-            out.groupby("dataset")[f"mean_smape_{outcome}"].rank(method="min").astype(int)
+            out.groupby("dataset")[f"mean_smape_{outcome}"].rank(method="min").astype("Int64")
         )
     return out
 
@@ -716,6 +846,21 @@ def _pooled_differential(
     return diffs.mean(axis=0), int(lag_q.pop())
 
 
+PAIRED_FAMILIES: tuple[str, ...] = ("pooled", "per_dataset", "pathogen")
+
+
+def paired_family(ds: PanelDataset) -> str:
+    """Holm family of a dataset's per-dataset tests: COVID-19 datasets or the second pathogen."""
+    return "pathogen" if ds.group == "pathogen" else "per_dataset"
+
+
+def _metric_outcome(metric_label: str) -> str:
+    for outcome in OUTCOMES:
+        if metric_label.endswith(f"_{outcome}"):
+            return outcome
+    raise ValueError(f"Metric {metric_label} does not name an outcome")
+
+
 def _paired_tests(
     loss_df: pd.DataFrame,
     key_col: str,
@@ -726,26 +871,32 @@ def _paired_tests(
     """Per-dataset and pooled-country HLN Diebold-Mariano tests.
 
     ``metrics`` lists (label, loss column, outcome filter); an empty filter
-    means the loss column already identifies the outcome. Differentials are
-    comparator minus reference, so a positive mean favours the reference.
-    Holm adjustment is applied separately within the per-dataset family and
-    within the pooled-country family; both are fixed here in code and were not
-    pre-registered.
+    means the loss column already identifies the outcome. A dataset is tested
+    only on the outcomes it records. Differentials are comparator minus
+    reference, so a positive mean favours the reference. Holm adjustment is
+    applied separately within the per-dataset COVID-19 family, within the
+    pooled-country family, and within the second-pathogen family; all three
+    are fixed here in code and were not pre-registered.
     """
     rows: list[dict[str, object]] = []
     for metric_label, loss_col, outcome in metrics:
+        m_outcome = _metric_outcome(metric_label)
         pivots: dict[str, pd.DataFrame] = {}
-        for ds_id in PANEL_DATASETS:
+        for ds_id, ds in PANEL_DATASETS.items():
+            if m_outcome not in ds.outcomes:
+                continue
             sub = loss_df[loss_df["dataset"] == ds_id]
             if outcome:
                 sub = sub[sub["outcome"] == outcome]
             pivots[ds_id] = sub.pivot(index="t_stop", columns=key_col, values=loss_col).sort_index()
         for ds_id, ds in PANEL_DATASETS.items():
+            if ds_id not in pivots:
+                continue
             for comp in comparators:
                 diff = (pivots[ds_id][comp] - pivots[ds_id][reference]).to_numpy(dtype=float)
                 rows.append(
                     {
-                        "family": "per_dataset",
+                        "family": paired_family(ds),
                         "dataset": ds_id,
                         "ref": reference,
                         "comp": comp,
@@ -767,10 +918,11 @@ def _paired_tests(
             )
     out = pd.DataFrame(rows)
     out["dm_p_holm"] = np.nan
-    for family in ("per_dataset", "pooled"):
+    for family in PAIRED_FAMILIES:
         mask = (out["family"] == family).to_numpy()
-        out.loc[mask, "dm_p_holm"] = rob.holm_adjust(out.loc[mask, "dm_p"].to_numpy(dtype=float))
-    fam_rank = {"pooled": 0, "per_dataset": 1}
+        if mask.any():
+            out.loc[mask, "dm_p_holm"] = rob.holm_adjust(out.loc[mask, "dm_p"].to_numpy(dtype=float))
+    fam_rank = {family: i for i, family in enumerate(PAIRED_FAMILIES)}
     ds_rank = {POOLED_ID: -1, **{ds_id: i for i, ds_id in enumerate(PANEL_DATASETS)}}
     met_rank = {m[0]: i for i, m in enumerate(metrics)}
     comp_rank = {c: i for i, c in enumerate(comparators)}
@@ -878,7 +1030,11 @@ FIG_WIS_METHODS: list[tuple[str, str, str, str]] = [
 
 
 def _fig_tick_label(ds: PanelDataset) -> str:
-    return "World" if ds.group == "contrast" else ds.iso_code
+    if ds.group == "contrast":
+        return "World"
+    if ds.group == "pathogen":
+        return f"Flu ({ds.iso_code})"
+    return ds.iso_code
 
 
 def plot_panel_evaluation(
@@ -889,8 +1045,9 @@ def plot_panel_evaluation(
     Top row: mean sMAPE of new cases and new deaths per dataset and model.
     Bottom row: empirical coverage of the nominal 95% interval and mean
     log-scale weighted interval score per dataset; filled markers are new
-    cases, open markers new deaths. A dashed vertical line separates the
-    countries from the contrast and second-pathogen datasets.
+    cases, open markers new deaths. Dashed vertical lines separate the
+    countries, the global contrast, and the second pathogen. A dataset without
+    deaths has no marker in the death panel and no open markers.
     """
     import matplotlib
 
@@ -901,7 +1058,6 @@ def plot_panel_evaluation(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     datasets = list(PANEL_DATASETS.values())
     xpos = np.arange(len(datasets), dtype=float)
-    n_country = len(datasets_in_group("country"))
     p_idx = point_summary_df.set_index(["dataset", "model_key"])
     i_idx = interval_summary_df.set_index(["dataset", "outcome", "method"])
 
@@ -913,11 +1069,14 @@ def plot_panel_evaluation(
         y=0.995,
     )
 
+    boundaries = [i for i in range(1, len(datasets)) if datasets[i].group != datasets[i - 1].group]
+    has = {(ds.dataset_id, o): o in ds.outcomes for ds in datasets for o in OUTCOMES}
+
     def _finish(ax, title: str, ylabel: str) -> None:
         ax.set_xticks(xpos)
         ax.set_xticklabels([_fig_tick_label(ds) for ds in datasets], fontsize=10)
-        if n_country < len(datasets):
-            ax.axvline(n_country - 0.5, color="#94A3B8", linestyle="--", linewidth=1.0)
+        for b_idx in boundaries:
+            ax.axvline(b_idx - 0.5, color="#94A3B8", linestyle="--", linewidth=1.0)
         ax.set_xlim(-0.6, len(datasets) - 0.4)
         ax.set_ylabel(ylabel, fontsize=10.5)
         ax.set_title(title, fontsize=11, fontweight="bold")
@@ -925,18 +1084,20 @@ def plot_panel_evaluation(
 
     for ax, outcome, letter in ((axes[0, 0], "cases", "a"), (axes[0, 1], "deaths", "b")):
         offsets = np.linspace(-0.28, 0.28, len(FIG_POINT_MODELS))
+        shown = [ds for ds in datasets if has[(ds.dataset_id, outcome)]]
+        x_shown = np.array([xpos[datasets.index(ds)] for ds in shown], dtype=float)
         for off, (mkey, col, mk, _) in zip(offsets, FIG_POINT_MODELS):
-            vals = [float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}"]) for ds in datasets]
+            vals = [float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}"]) for ds in shown]
             lo = [
                 float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}_ci_lo"])
-                for ds in datasets
+                for ds in shown
             ]
             hi = [
                 float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}_ci_hi"])
-                for ds in datasets
+                for ds in shown
             ]
             ax.errorbar(
-                xpos + off,
+                x_shown + off,
                 vals,
                 yerr=[np.subtract(vals, lo), np.subtract(hi, vals)],
                 fmt=mk,
@@ -947,6 +1108,10 @@ def plot_panel_evaluation(
                 linestyle="none",
             )
         ax.set_ylim(0, None)
+        for ds in datasets:
+            if not has[(ds.dataset_id, outcome)]:
+                ax.text(xpos[datasets.index(ds)], 0.04, "not\nrecorded", transform=ax.get_xaxis_transform(),
+                        ha="center", va="bottom", fontsize=8.5, color="#64748B")
         _finish(
             ax,
             f"({letter}) New {outcome}: mean sMAPE with block-bootstrap 95% interval",
@@ -958,7 +1123,11 @@ def plot_panel_evaluation(
     offsets = np.linspace(-0.26, 0.26, len(FIG_COVERAGE_METHODS))
     for off, (mkey, col, mk, _) in zip(offsets, FIG_COVERAGE_METHODS):
         for outcome, face, shift in (("cases", col, -0.05), ("deaths", "white", 0.05)):
-            vals = [float(i_idx.loc[(ds.dataset_id, outcome, mkey), "coverage_95"]) for ds in datasets]
+            vals = [
+                float(i_idx.loc[(ds.dataset_id, outcome, mkey), "coverage_95"])
+                if has[(ds.dataset_id, outcome)] else math.nan
+                for ds in datasets
+            ]
             ax.plot(xpos + off + shift, vals, linestyle="none", marker=mk, markersize=7,
                     markerfacecolor=face, markeredgecolor=col, markeredgewidth=1.5)
     ax.set_ylim(40, 102)
@@ -968,7 +1137,11 @@ def plot_panel_evaluation(
     offsets = np.linspace(-0.26, 0.26, len(FIG_WIS_METHODS))
     for off, (mkey, col, mk, _) in zip(offsets, FIG_WIS_METHODS):
         for outcome, face, shift in (("cases", col, -0.05), ("deaths", "white", 0.05)):
-            vals = [float(i_idx.loc[(ds.dataset_id, outcome, mkey), "mean_wis_log"]) for ds in datasets]
+            vals = [
+                float(i_idx.loc[(ds.dataset_id, outcome, mkey), "mean_wis_log"])
+                if has[(ds.dataset_id, outcome)] else math.nan
+                for ds in datasets
+            ]
             ax.plot(xpos + off + shift, vals, linestyle="none", marker=mk, markersize=7,
                     markerfacecolor=face, markeredgecolor=col, markeredgewidth=1.5)
     ax.set_ylim(0, None)
@@ -1134,22 +1307,24 @@ def render_panel_latex(
 
     for ds in PANEL_DATASETS.values():
         row = inv_idx.loc[ds.dataset_id]
+        ds_tags = {o: t for o, t in OUTCOME_TAGS.items() if o in ds.outcomes}
         macro(f"Panel{ds.tag}TunedWindow", str(int(row["stick_window"])))
         macro(f"Panel{ds.tag}TunedLag", str(int(row["stick_max_lag"])))
-        macro(
-            f"Panel{ds.tag}ZeroDeathWeeks",
-            str(int(round(float(row["zero_death_share_pct"]) / 100.0 * int(row["n_post_train"])))),
-        )
+        if "deaths" in ds.outcomes:
+            macro(
+                f"Panel{ds.tag}ZeroDeathWeeks",
+                str(int(round(float(row["zero_death_share_pct"]) / 100.0 * int(row["n_post_train"])))),
+            )
         for mkey, mtag in point_tags.items():
             prow = p_idx.loc[(ds.dataset_id, mkey)]
-            for outcome, otag in OUTCOME_TAGS.items():
+            for outcome, otag in ds_tags.items():
                 macro(f"Panel{ds.tag}{mtag}Smape{otag}", f"{float(prow[f'mean_smape_{outcome}']):.1f}")
                 macro(
                     f"Panel{ds.tag}{mtag}MedSmape{otag}",
                     f"{float(prow[f'median_smape_{outcome}']):.1f}",
                 )
                 macro(f"Panel{ds.tag}{mtag}RelMae{otag}", f"{float(prow[f'rel_mae_{outcome}']):.2f}")
-        for outcome, otag in OUTCOME_TAGS.items():
+        for outcome, otag in ds_tags.items():
             for mkey, mtag in prb.METHOD_TAGS.items():
                 irow = i_idx.loc[(ds.dataset_id, outcome, mkey)]
                 macro(f"Panel{ds.tag}{otag}{mtag}Cov", f"{float(irow['coverage_95']):.1f}")
@@ -1199,8 +1374,10 @@ def render_panel_latex(
             macro(f"{base}PHolmProse", prb._fmt_p_prose(float(row["dm_p_holm"]), "Holm"))
 
     def family_macros(df: pd.DataFrame, prefix: str) -> None:
-        for family, ftag in (("pooled", "Pooled"), ("per_dataset", "Dataset")):
+        for family, ftag in (("pooled", "Pooled"), ("per_dataset", "Dataset"), ("pathogen", "Pathogen")):
             fam = df[df["family"] == family]
+            if fam.empty:
+                continue
             sig = fam[fam["dm_p_holm"] < 0.05]
             macro(f"{prefix}{ftag}FamilySize", str(len(fam)))
             macro(f"{prefix}{ftag}Significant", str(len(sig)))
@@ -1254,6 +1431,48 @@ def render_panel_latex(
         )
         macro(f"PanelCountry{ctag}Falls", str(int(n_falls)))
 
+    # Second pathogen: protocol, totals, and its own family of paired tests
+    for ds in datasets_in_group("pathogen"):
+        row = inv_idx.loc[ds.dataset_id]
+        tag = ds.tag
+        macro(f"Panel{tag}Weeks", str(int(row["n_periods"])))
+        macro(f"Panel{tag}ValOrigins", str(int(row["n_val_origins"])))
+        macro(f"Panel{tag}TestOrigins", str(int(row["n_test_origins"])))
+        macro(f"Panel{tag}WindowStart", _fmt_date(str(row["start_date"])))
+        macro(f"Panel{tag}WindowEnd", _fmt_date(str(row["end_date"])))
+        macro(f"Panel{tag}TrainEnd", _fmt_date(str(row["train_end"])))
+        macro(f"Panel{tag}ValEnd", _fmt_date(str(row["val_end"])))
+        macro(f"Panel{tag}FirstTestOrigin", _fmt_date(str(row["first_test_origin"])))
+        macro(f"Panel{tag}LastTestOrigin", _fmt_date(str(row["last_test_origin"])))
+        macro(f"Panel{tag}TotalCases", _fmt_count(row["total_cases"]))
+        macro(f"Panel{tag}TestCases", _fmt_count(row["test_cases"]))
+        macro(f"Panel{tag}ZeroCaseShare", f"{float(row['zero_case_share_pct']):.1f}")
+        macro(f"Panel{tag}CumShareOfPop", f"{float(row['total_cases']) / float(row['population']) * 100.0:.2f}")
+        family = paired_family(ds)
+        for comp in POINT_COMPARATORS:
+            prow = pp_idx.loc[(family, ds.dataset_id, "smape_cases", comp)]
+            base = f"Panel{tag}{comp_tags[comp]}Cases"
+            macro(f"{base}Diff", _signed(float(prow["mean_diff"]), 1))
+            macro(f"{base}Ci", _ci(float(prow["ci95_lo"]), float(prow["ci95_hi"]), 1))
+            macro(f"{base}Win", f"{float(prow['win_rate_pct']):.1f}")
+            macro(f"{base}P", _fmt_p(float(prow["dm_p"])))
+            macro(f"{base}PHolm", _fmt_p(float(prow["dm_p_holm"])))
+            macro(f"{base}PHolmProse", prb._fmt_p_prose(float(prow["dm_p_holm"]), "Holm"))
+        for comp in INTERVAL_COMPARATORS:
+            irow = ip_idx.loc[(family, ds.dataset_id, "wis_log_cases", comp)]
+            base = f"Panel{tag}Int{prb.METHOD_TAGS[comp]}Cases"
+            macro(f"{base}Diff", _signed(float(irow["mean_diff"]), 3))
+            macro(f"{base}Ci", _ci(float(irow["ci95_lo"]), float(irow["ci95_hi"]), 3))
+            macro(f"{base}P", _fmt_p(float(irow["dm_p"])))
+            macro(f"{base}PHolm", _fmt_p(float(irow["dm_p_holm"])))
+            macro(f"{base}PHolmProse", prb._fmt_p_prose(float(irow["dm_p_holm"]), "Holm"))
+        rank = int(p_idx.loc[(ds.dataset_id, POINT_REFERENCE), "rank_smape_cases"])
+        macro(f"Panel{tag}DynRankCases", str(rank))
+        macro(f"Panel{tag}ModelCount", str(len(rob.model_keys_for(ds.spec))))
+        t_worst, share = worst_origin_share(point_df, ds.dataset_id, POINT_REFERENCE)
+        macro(f"Panel{tag}WorstOrigin", _fmt_date(t_worst))
+        macro(f"Panel{tag}WorstShare", f"{share:.1f}")
+
     # Largest single-origin error of the tuned model on the global contrast
     for ds in datasets_in_group("contrast"):
         t_worst, share = worst_origin_share(point_df, ds.dataset_id, POINT_REFERENCE)
@@ -1276,6 +1495,9 @@ def render_panel_latex(
     def point_cells(values: dict[str, dict[str, float]]) -> list[str]:
         cells: list[str] = []
         for outcome in OUTCOMES:
+            if outcome not in values:
+                cells += ["--"] * len(HEADLINE_POINT_MODELS)
+                continue
             best = min(values[outcome].values())
             for mkey, _, _ in HEADLINE_POINT_MODELS:
                 val = values[outcome][mkey]
@@ -1299,12 +1521,14 @@ def render_panel_latex(
                 " & ".join(["\\textit{Six-country mean}", "", *point_cells(means)]) + " \\\\"
             )
             rows.append("\\midrule")
+        elif prev_group and ds.group != prev_group:
+            rows.append("\\midrule")
         values = {
             outcome: {
                 mkey: float(p_idx.loc[(ds.dataset_id, mkey), f"mean_smape_{outcome}"])
                 for mkey, _, _ in HEADLINE_POINT_MODELS
             }
-            for outcome in OUTCOMES
+            for outcome in ds.outcomes
         }
         tuned = f"$({int(inv_idx.loc[ds.dataset_id, 'stick_window'])}, {int(inv_idx.loc[ds.dataset_id, 'stick_max_lag'])})$"
         rows.append(" & ".join([ds.label, tuned, *point_cells(values)]) + " \\\\")
@@ -1316,10 +1540,13 @@ def render_panel_latex(
     rows = []
     prev_group = ""
     for ds in ordered:
-        if prev_group == "country" and ds.group != "country":
+        if prev_group and ds.group != prev_group:
             rows.append("\\midrule")
         cells = [ds.label]
         for outcome in OUTCOMES:
+            if outcome not in ds.outcomes:
+                cells += ["--"] * (2 + len(HEADLINE_WIS_METHODS))
+                continue
             wis = {
                 m: float(i_idx.loc[(ds.dataset_id, outcome, m), "mean_wis_log"])
                 for m in HEADLINE_WIS_METHODS
@@ -1351,9 +1578,11 @@ def render_panel_latex(
                     str(int(row["n_periods"])),
                     f"{int(row['n_val_origins'])} / {int(row['n_test_origins'])}",
                     _fmt_count(row["test_cases"]),
-                    _fmt_count(row["test_deaths"]),
+                    "--" if math.isnan(float(row["test_deaths"])) else _fmt_count(row["test_deaths"]),
                     f"{float(row['zero_case_share_pct']):.1f}",
-                    f"{float(row['zero_death_share_pct']):.1f}",
+                    "--"
+                    if math.isnan(float(row["zero_death_share_pct"]))
+                    else f"{float(row['zero_death_share_pct']):.1f}",
                     tuned,
                 ]
             )
@@ -1372,6 +1601,9 @@ def render_panel_latex(
             prow = p_idx.loc[(ds.dataset_id, mkey)]
             cells = [rob.MODEL_TEX_LABELS[mkey]]
             for outcome in OUTCOMES:
+                if outcome not in ds.outcomes:
+                    cells += ["--"] * 4
+                    continue
                 rel = float(prow[f"rel_mae_{outcome}"])
                 cells += [
                     f"{float(prow[f'mean_smape_{outcome}']):.1f}",
@@ -1395,12 +1627,15 @@ def render_panel_latex(
     ) -> list[str]:
         out_rows: list[str] = []
         blocks = [("pooled", POOLED_ID, f"Six countries pooled, $K = {int(first['n_test_origins'])}$")]
-        blocks += [("per_dataset", ds.dataset_id, ds.label) for ds in ordered]
+        blocks += [(paired_family(ds), ds.dataset_id, ds.label) for ds in ordered]
         for b_idx, (family, ds_id, title) in enumerate(blocks):
             if b_idx > 0:
                 out_rows.append("\\midrule")
             out_rows.append(f"\\multicolumn{{8}}{{l}}{{\\textit{{{title}}}}} \\\\")
+            ds_outcomes = PANEL_DATASETS[ds_id].outcomes if ds_id in PANEL_DATASETS else OUTCOMES
             for metric, olabel in metrics:
+                if _metric_outcome(metric) not in ds_outcomes:
+                    continue
                 for comp in comparators:
                     row = df_idx.loc[(family, ds_id, metric, comp)]
                     kern = "" if str(row["dm_kernel"]) == "rectangular" else r"{}$^{\dagger}$"
@@ -1446,7 +1681,7 @@ def render_panel_latex(
     rows = []
     first_block = True
     for ds in ordered:
-        for outcome in OUTCOMES:
+        for outcome in ds.outcomes:
             if not first_block:
                 rows.append("\\midrule")
             first_block = False
@@ -1476,7 +1711,7 @@ def render_panel_latex(
     rows = []
     q_col = f"abs_log_residual_{prb._qname(0.95)}"
     for ds in ordered:
-        for outcome in OUTCOMES:
+        for outcome in ds.outcomes:
             val = s_idx.loc[(ds.dataset_id, outcome, "dynasir", "validation")]
             tst = s_idx.loc[(ds.dataset_id, outcome, "dynasir", "test")]
             rows.append(

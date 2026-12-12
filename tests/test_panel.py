@@ -5,7 +5,8 @@ selects the countries; the shared split and origin grid; regeneration of
 every derived CSV and of the LaTeX macros from the three committed model-fit
 tables; reproduction of committed rows at one origin; causality of the point
 and interval forecasts on a country series; per-dataset calibration; the
-paired-test families and the pooled-country differential; the claims made in
+paired-test families and the pooled-country differential; the fit-status
+record and the guards against missing or infinite values; the claims made in
 the manuscript; and the wiring of the manuscript and the supplementary
 information.
 """
@@ -369,6 +370,126 @@ def test_worst_origin_share_identifies_the_dominant_origin() -> None:
         }
     )
     assert pb.worst_origin_share(point_df, "x", "m") == ("2022-12-18", 70.0)
+    point_df["mae_cases"] = 0.0
+    with pytest.raises(RuntimeError, match="summed case MAE"):
+        pb.worst_origin_share(point_df, "x", "m")
+
+
+def test_holm_adjust_matches_hand_computed_values() -> None:
+    # Sorted p = 0.01, 0.03, 0.04 -> 3 x 0.01, 2 x 0.03, max(0.06, 1 x 0.04) = 0.03, 0.06, 0.06.
+    np.testing.assert_allclose(rob.holm_adjust(np.array([0.01, 0.04, 0.03])), [0.03, 0.06, 0.06])
+    # Step-down monotonicity and the cap at one.
+    np.testing.assert_allclose(rob.holm_adjust(np.array([0.5, 0.2, 0.9])), [1.0, 0.6, 1.0])
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+def test_paired_row_rejects_missing_or_infinite_differentials(bad: float) -> None:
+    diff = np.array([1.0, -0.5, 2.0, 0.25, bad, 1.5, -1.0, 0.75])
+    with pytest.raises(RuntimeError, match="missing or infinite"):
+        pb._paired_row(diff, 3)
+    with pytest.raises(RuntimeError, match="missing or infinite"):
+        pb._paired_row(np.array([]), 3)
+
+
+def test_point_summary_rejects_mismatched_or_zero_scale(inputs) -> None:
+    point_df = inputs[1]
+    dropped = point_df.drop(
+        point_df[
+            (point_df["dataset"] == "covid_mex")
+            & (point_df["model_key"] == "arima")
+            & (point_df["origin_idx"] == 5)
+        ].index
+    )
+    with pytest.raises(RuntimeError, match="origins differ"):
+        pb.summarize_point(dropped)
+    zero_scale = point_df.copy()
+    mask = (zero_scale["dataset"] == "covid_mex") & (zero_scale["model_key"] == pb.SCALE_MODEL)
+    zero_scale.loc[mask, "mae_deaths"] = 0.0
+    with pytest.raises(RuntimeError, match="finite and positive"):
+        pb.summarize_point(zero_scale)
+
+
+def test_unbounded_intervals_stop_the_derivation(inputs) -> None:
+    """With too few calibration origins the conformal bound is infinite and must not be scored."""
+    base_df = inputs[2]
+    sub = base_df[base_df["cadence"] == "covid_gbr"]
+    first_test = sub[sub["split"] == "test"]["t_stop"].min()
+    starved = sub[(sub["split"] == "test") | (sub["t_stop"] >= "2022-07-31")]
+    assert (starved["t_stop"] < first_test).any()
+    with pytest.raises(RuntimeError, match="missing or infinite"):
+        pb.derive_interval_frames(starved)
+
+
+# ---------------------------------------------------------------------------
+# Fit status
+# ---------------------------------------------------------------------------
+
+
+def test_covariance_fallback_flag() -> None:
+    assert not prb.covariance_uses_psd_fallback(np.array([[2.0, 0.5], [0.5, 1.0]]))
+    assert prb.covariance_uses_psd_fallback(np.array([[1.0, 1.0], [1.0, 1.0]]))
+    assert not prb.covariance_uses_psd_fallback(np.empty((0, 0)))
+
+
+def test_fit_status_record_leaves_the_forecasts_unchanged(inputs) -> None:
+    ds_id = "covid_ind"
+    ds = pb.PANEL_DATASETS[ds_id]
+    raw = pb.load_panel_series(ds)
+    val, _ = pb.panel_origins(ds, raw)
+    tuned = pb.tuned_params_from_grid(inputs[0])[ds_id][pb.TUNED_VARIANT]
+    diag: dict[str, object] = {}
+    res = [
+        prb.forecast_origin_probabilistic(
+            raw, val[2], ds.spec, tuned, 50, np.random.default_rng(11),
+            comparator_window=ds.spec.w_ref, **kwargs,
+        )
+        for kwargs in ({}, {"diagnostics": diag})
+    ]
+    for outcome in pb.OUTCOMES:
+        for key, arr in res[0][outcome].items():
+            assert np.array_equal(arr, res[1][outcome][key]), (outcome, key)
+        info = diag[outcome]
+        assert set(info) == {"order", "converged", "nonconverged_candidates"}
+        assert re.fullmatch(r"\d-1-\d", str(info["order"]))
+        assert 0 <= int(info["nonconverged_candidates"]) <= pb.ARIMA_CANDIDATE_ORDERS
+    assert diag["var_path"] in {"full_var", "partial_var", "autoreg", "constant"}
+    assert isinstance(diag["cov_psd_fallback"], bool)
+
+    # The committed base rows of this origin carry the same fit status.
+    base_df = inputs[2]
+    rows = base_df[
+        (base_df["cadence"] == ds_id) & (base_df["split"] == "validation") & (base_df["origin_idx"] == 2)
+    ]
+    for outcome in pb.OUTCOMES:
+        sub = rows[rows["outcome"] == outcome]
+        assert set(sub["arima_order"]) == {diag[outcome]["order"]}
+        assert set(sub["arima_nonconverged_candidates"].astype(int)) == {
+            int(diag[outcome]["nonconverged_candidates"])
+        }
+    assert set(rows["var_path"]) == {diag["var_path"]}
+
+
+def test_fit_diagnostics_cover_every_origin(inputs, frames) -> None:
+    fd = frames["fit_diagnostics"]
+    assert len(fd) == len(pb.PANEL_DATASETS) * len(pb.SPLITS)
+    inv = frames["inventory"].set_index("dataset")
+    for _, row in fd.iterrows():
+        col = "n_val_origins" if row["split"] == "validation" else "n_test_origins"
+        assert int(row["n_origins"]) == int(inv.loc[row["dataset"], col])
+        assert int(row["var_full"]) + int(row["var_other"]) == int(row["n_origins"])
+        assert int(row["arima_fits"]) == len(pb.OUTCOMES) * int(row["n_origins"])
+        assert 0 <= int(row["arima_selected_nonconverged"]) <= int(row["arima_fits"])
+        assert 0 <= int(row["cov_psd_fallback"]) <= int(row["n_origins"])
+    base_df = inputs[2]
+    for col in pb.FIT_STATUS_COLUMNS:
+        assert base_df[col].notna().all(), col
+    # The held-out ARIMA orders of the interval path are those of the point path.
+    point = inputs[1]
+    arima = point[point["model_key"] == "arima"].set_index(["dataset", "origin_idx"])
+    test_rows = base_df[(base_df["split"] == "test") & (base_df["horizon_step"] == 1)]
+    for _, row in test_rows.iterrows():
+        expected = arima.loc[(row["cadence"], int(row["origin_idx"])), f"arima_order_{row['outcome']}"]
+        assert row["arima_order"] == expected
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +504,12 @@ def test_reported_panel_claims_hold_in_the_committed_results(inputs, frames) -> 
     ps = frames["point_summary"].set_index(["dataset", "model_key"])
     isum = frames["interval_summary"].set_index(["dataset", "outcome", "method"])
     countries = _country_ids()
+
+    # Supplementary note (iv): every selected ARIMA fit converged (non-converged
+    # candidates were passed over), and the random walk was selected only on India.
+    fd = frames["fit_diagnostics"]
+    assert int(fd["arima_selected_nonconverged"].sum()) == 0
+    assert set(fd.loc[fd["arima_random_walk"] > 0, "dataset"]) == {"covid_ind"}
 
     def pooled(metric: str, comp: str) -> pd.Series:
         return pp.loc[("pooled", pb.POOLED_ID, metric, comp)]

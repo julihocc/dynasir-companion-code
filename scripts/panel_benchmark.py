@@ -43,6 +43,15 @@ of the tuned stick-breaking model, ARIMA quantiles, persistence points) on the
 validation and held-out origins. Rolling conformal calibration, scoring, and
 the paired tests are derived from these two tables.
 
+Fit status. Third-party warnings are silenced in every worker, so the fit
+status is recorded instead: each base-forecast row carries the Stage 2 path of
+the tuned model, whether its Monte Carlo draws used the eigen fallback for the
+innovation covariance, the selected ARIMA order, whether that ARIMA fit
+converged, and the number of non-converged ARIMA candidate orders.
+``panel_fit_diagnostics.csv`` counts them per dataset and split. Loss
+differentials, scale errors, and calibrated intervals must be finite; a
+missing or infinite value stops the run instead of entering a mean or a test.
+
 Symbols: ``K`` is the number of rolling origins, ``H`` the forecast horizon,
 ``M`` the number of Monte Carlo replicates.
 
@@ -51,7 +60,8 @@ Outputs (``paper/companion_figures/panel/``):
   panel_base_forecasts.csv (the three files that need model fits)
 - panel_datasets.csv, panel_point_summary.csv, panel_point_paired_tests.csv,
   panel_interval_per_origin.csv, panel_interval_summary.csv,
-  panel_interval_paired_tests.csv, panel_score_shift.csv
+  panel_interval_paired_tests.csv, panel_score_shift.csv,
+  panel_fit_diagnostics.csv
 - panel_evaluation.png (300 DPI)
 - paper/generated/panel_metrics.tex
 """
@@ -87,7 +97,11 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import probabilistic_rolling_benchmark as prb  # noqa: E402
 import rolling_origin_benchmark as rob  # noqa: E402
-from benchmark_static_vs_dynamic import _backward_increments, _compute_metrics  # noqa: E402
+from benchmark_static_vs_dynamic import (  # noqa: E402
+    ARIMA_LOGDIFF_MAX_ORDER,
+    _backward_increments,
+    _compute_metrics,
+)
 from frozen_owid_loader import load_frozen_owid  # noqa: E402
 from rolling_origin_benchmark import CadenceSpec  # noqa: E402
 
@@ -103,6 +117,7 @@ INTERVAL_ORIGIN_CSV_PATH = OUT_DIR / "panel_interval_per_origin.csv"
 INTERVAL_SUMMARY_CSV_PATH = OUT_DIR / "panel_interval_summary.csv"
 INTERVAL_PAIRED_CSV_PATH = OUT_DIR / "panel_interval_paired_tests.csv"
 SHIFT_CSV_PATH = OUT_DIR / "panel_score_shift.csv"
+FIT_DIAG_CSV_PATH = OUT_DIR / "panel_fit_diagnostics.csv"
 FIG_PATH = OUT_DIR / "panel_evaluation.png"
 LATEX_PATH = REPO_ROOT / "paper" / "generated" / "panel_metrics.tex"
 
@@ -316,6 +331,7 @@ def run_panel_origin(
     ]
 
     rng = np.random.default_rng(_panel_seed(str(ds_id), str(split), int(origin_idx)))
+    diag: dict[str, object] = {}
     fc = prb.forecast_origin_probabilistic(
         raw_df,
         t0,
@@ -324,6 +340,7 @@ def run_panel_origin(
         int(n_paths),
         rng,
         comparator_window=spec.w_ref,
+        diagnostics=diag,
     )
 
     point_rows: list[dict[str, object]] = []
@@ -381,6 +398,12 @@ def run_panel_origin(
             }
             for key, arr in fc[outcome].items():
                 row[key] = float(arr[h_idx])
+            arima_info = diag[outcome]
+            row["var_path"] = str(diag["var_path"])
+            row["cov_psd_fallback"] = bool(diag["cov_psd_fallback"])
+            row["arima_order"] = str(arima_info["order"])
+            row["arima_converged"] = bool(arima_info["converged"])
+            row["arima_nonconverged_candidates"] = int(arima_info["nonconverged_candidates"])
             base_rows.append(row)
     return point_rows, base_rows
 
@@ -602,6 +625,8 @@ def summarize_point(point_df: pd.DataFrame) -> pd.DataFrame:
         scale = sub[sub["model_key"] == SCALE_MODEL]
         for model_key in rob.model_keys_for(PANEL_DATASETS[ds_id].spec):
             grp = sub[sub["model_key"] == model_key].sort_values("origin_idx")
+            if set(grp["origin_idx"]) != set(scale["origin_idx"]):
+                raise RuntimeError(f"{ds_id}/{model_key}: origins differ from the scale model")
             row: dict[str, object] = {
                 "dataset": ds_id,
                 "model_key": model_key,
@@ -616,10 +641,17 @@ def summarize_point(point_df: pd.DataFrame) -> pd.DataFrame:
                 row[f"median_smape_{outcome}"] = float(np.median(sm))
                 row[f"mean_smape_{outcome}_ci_lo"] = float(lo)
                 row[f"mean_smape_{outcome}_ci_hi"] = float(hi)
+                if not np.all(np.isfinite(sm)):
+                    raise RuntimeError(f"{ds_id}/{model_key}: non-finite sMAPE ({outcome})")
                 mae = float(grp[f"mae_{outcome}"].mean())
                 mae_scale = float(scale[f"mae_{outcome}"].mean())
+                if not (math.isfinite(mae) and math.isfinite(mae_scale) and mae_scale > 0.0):
+                    raise RuntimeError(
+                        f"{ds_id}/{model_key}: MAE {mae} or scale MAE {mae_scale} ({outcome}) "
+                        "is not finite and positive"
+                    )
                 row[f"mean_mae_{outcome}"] = mae
-                row[f"rel_mae_{outcome}"] = mae / mae_scale if mae_scale > 0.0 else math.nan
+                row[f"rel_mae_{outcome}"] = mae / mae_scale
             rows.append(row)
     out = pd.DataFrame(rows)
     for outcome in OUTCOMES:
@@ -630,6 +662,15 @@ def summarize_point(point_df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _paired_row(diff: np.ndarray, lag_q: int) -> dict[str, object]:
+    """HLN-DM test, block-bootstrap interval, and win rate of one loss differential.
+
+    A missing or infinite differential (a model absent at an origin, or an
+    unbounded interval score) raises, because it would otherwise turn into a
+    missing p-value that Holm's adjustment reports as 1.
+    """
+    diff = np.asarray(diff, dtype=float)
+    if diff.size == 0 or not np.all(np.isfinite(diff)):
+        raise RuntimeError("Loss differential is empty or contains a missing or infinite value")
     stat, pval, kernel = rob.hln_dm_test(diff, lag_q)
     lo, hi = rob.moving_block_bootstrap_ci(diff)
     return {
@@ -780,6 +821,11 @@ def derive_interval_frames(base_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Data
     (``probabilistic_rolling_benchmark``), applied to each dataset separately.
     """
     interval_df = prb.build_intervals(base_df)
+    bounds = interval_df[[c for c in interval_df.columns if c.startswith(("lower_", "upper_"))]]
+    if bounds.empty or not np.all(np.isfinite(bounds.to_numpy(dtype=float))):
+        raise RuntimeError(
+            "An interval bound is missing or infinite (too few calibration origins?)"
+        )
     scored_df = prb.score_intervals(interval_df)
     per_origin_df = prb.aggregate_per_origin(scored_df).rename(columns={"cadence": "dataset"})
     summary_df = prb.summarize_scores(
@@ -1012,8 +1058,11 @@ def _bold(text: str, flag: bool) -> str:
 def worst_origin_share(point_df: pd.DataFrame, dataset_id: str, model_key: str) -> tuple[str, float]:
     """Origin with the largest case MAE of a model and its share of the summed MAE (%)."""
     sub = point_df[(point_df["dataset"] == dataset_id) & (point_df["model_key"] == model_key)]
+    total = float(sub["mae_cases"].sum())
+    if not (math.isfinite(total) and total > 0.0):
+        raise RuntimeError(f"{dataset_id}/{model_key}: summed case MAE is {total}")
     idx = sub["mae_cases"].idxmax()
-    return str(sub.loc[idx, "t_stop"]), float(sub.loc[idx, "mae_cases"] / sub["mae_cases"].sum() * 100.0)
+    return str(sub.loc[idx, "t_stop"]), float(sub.loc[idx, "mae_cases"] / total * 100.0)
 
 
 def render_panel_latex(
@@ -1024,6 +1073,7 @@ def render_panel_latex(
     interval_summary_df: pd.DataFrame,
     interval_paired_df: pd.DataFrame,
     shift_df: pd.DataFrame,
+    fit_diag_df: pd.DataFrame,
 ) -> str:
     """Render deterministic LaTeX macros and table rows from the derived frames."""
     inv_idx = inventory_df.set_index("dataset")
@@ -1439,6 +1489,21 @@ def render_panel_latex(
             )
     block("PanelShiftTableRows", rows)
 
+    # Fit status (all datasets, validation and held-out origins)
+    fd = fit_diag_df
+    macro("PanelFitOrigins", _fmt_count(float(fd["n_origins"].sum())))
+    macro("PanelFitVarOther", str(int(fd["var_other"].sum())))
+    macro("PanelFitCovFallback", str(int(fd["cov_psd_fallback"].sum())))
+    macro("PanelFitArimaFits", _fmt_count(float(fd["arima_fits"].sum())))
+    macro("PanelFitArimaSelectedNonconverged", str(int(fd["arima_selected_nonconverged"].sum())))
+    macro("PanelFitArimaRandomWalk", str(int(fd["arima_random_walk"].sum())))
+    macro("PanelFitArimaCandidateOrders", str(ARIMA_CANDIDATE_ORDERS))
+    total_cand = float(fd["arima_fits"].sum()) * ARIMA_CANDIDATE_ORDERS
+    macro(
+        "PanelFitArimaNonconvergedCandidatePct",
+        f"{100.0 * float(fd['arima_nonconverged_candidates'].sum()) / total_cand:.1f}",
+    )
+
     return "\n".join(lines) + "\n"
 
 
@@ -1447,12 +1512,72 @@ def render_panel_latex(
 # ---------------------------------------------------------------------------
 
 
+FIT_STATUS_COLUMNS: tuple[str, ...] = (
+    "var_path",
+    "cov_psd_fallback",
+    "arima_order",
+    "arima_converged",
+    "arima_nonconverged_candidates",
+)
+ARIMA_CANDIDATE_ORDERS = (ARIMA_LOGDIFF_MAX_ORDER + 1) ** 2
+
+
+def _as_bool(series: pd.Series) -> pd.Series:
+    """Booleans read back from a CSV (``True``/``False`` text or bool)."""
+    return series.map(lambda v: str(v).strip().lower() == "true").astype(bool)
+
+
+def summarize_fit_diagnostics(base_df: pd.DataFrame) -> pd.DataFrame:
+    """Fit status of the tuned model and of ARIMA per dataset and split.
+
+    Input: the base forecasts with the fit-status columns. Output: one row per
+    dataset and split with the number of origins, how many Stage 2 fits used
+    the full VAR, how many Monte Carlo samples used the covariance fallback,
+    the number of ARIMA fits (one per origin and outcome), how many selected
+    ARIMA fits did not converge, how many selected the random walk
+    ARIMA(0,1,0), and the share of non-converged ARIMA candidate orders.
+    """
+    missing = [c for c in FIT_STATUS_COLUMNS if c not in base_df.columns]
+    if missing:
+        raise RuntimeError(f"Base forecasts lack the fit-status columns {missing}")
+    first_step = base_df[base_df["horizon_step"] == 1]
+    rows: list[dict[str, object]] = []
+    for ds_id in PANEL_DATASETS:
+        for split in SPLITS:
+            sub = first_step[(first_step["cadence"] == ds_id) & (first_step["split"] == split)]
+            per_origin = sub.drop_duplicates("origin_idx")
+            n_origins = int(len(per_origin))
+            n_arima = int(len(sub))
+            if n_origins == 0 or n_arima != n_origins * len(OUTCOMES):
+                raise RuntimeError(f"{ds_id}/{split}: incomplete fit-status rows")
+            n_bad_candidates = int(sub["arima_nonconverged_candidates"].astype(int).sum())
+            rows.append(
+                {
+                    "dataset": ds_id,
+                    "split": split,
+                    "n_origins": n_origins,
+                    "var_full": int((per_origin["var_path"] == "full_var").sum()),
+                    "var_other": int((per_origin["var_path"] != "full_var").sum()),
+                    "cov_psd_fallback": int(_as_bool(per_origin["cov_psd_fallback"]).sum()),
+                    "arima_fits": n_arima,
+                    "arima_selected_nonconverged": int((~_as_bool(sub["arima_converged"])).sum()),
+                    "arima_random_walk": int((sub["arima_order"] == "0-1-0").sum()),
+                    "arima_nonconverged_candidates": n_bad_candidates,
+                    "arima_nonconverged_candidate_pct": 100.0
+                    * n_bad_candidates
+                    / (n_arima * ARIMA_CANDIDATE_ORDERS),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
 def derive_frames(
     val_grid_df: pd.DataFrame, point_df: pd.DataFrame, base_df: pd.DataFrame
 ) -> dict[str, pd.DataFrame]:
     """Every derived table from the three committed model-fit tables."""
     interval_origin_df, interval_summary_df, shift_df = derive_interval_frames(base_df)
     return {
+        "fit_diagnostics": summarize_fit_diagnostics(base_df),
         "inventory": build_dataset_inventory(val_grid_df),
         "point_summary": summarize_point(point_df),
         "point_paired": compute_point_paired(point_df),
@@ -1472,6 +1597,7 @@ def render_from_frames(point_df: pd.DataFrame, frames: dict[str, pd.DataFrame]) 
         frames["interval_summary"],
         frames["interval_paired"],
         frames["shift"],
+        frames["fit_diagnostics"],
     )
 
 
@@ -1483,6 +1609,7 @@ DERIVED_CSV_PATHS: dict[str, Path] = {
     "interval_summary": INTERVAL_SUMMARY_CSV_PATH,
     "interval_paired": INTERVAL_PAIRED_CSV_PATH,
     "shift": SHIFT_CSV_PATH,
+    "fit_diagnostics": FIT_DIAG_CSV_PATH,
 }
 
 

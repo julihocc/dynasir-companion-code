@@ -108,6 +108,9 @@ from rolling_origin_benchmark import (  # noqa: E402
     VAL_CSV_PATH,
     CadenceSpec,
     _atomic_write,
+    _fmt_ci,
+    _fmt_fixed,
+    _fmt_signed,
     _read_committed_csv,
     build_origins,
     default_block_length,
@@ -1398,7 +1401,7 @@ def _fmt_num(val: float, decimals: int = 1) -> str:
         return "$\\infty$"
     if abs(v) >= 1000.0:
         return f"{int(round(v)):,}"
-    return f"{v:.{decimals}f}"
+    return _fmt_fixed(v, decimals)
 
 
 def _fmt_p(p: float) -> str:
@@ -1414,18 +1417,6 @@ def _fmt_p_prose(p: float, sub: str = "") -> str:
     if pv < 0.001:
         return f"${sym} < 0.001$"
     return f"${sym} = {pv:.3f}$"
-
-
-def _fmt_signed(value: float, dec: int = 3) -> str:
-    """Signed number in math mode (a text-mode hyphen is not a minus sign)."""
-    rounded = round(float(value), dec)
-    if rounded == 0.0:
-        rounded = 0.0
-    return f"${rounded:.{dec}f}$"
-
-
-def _fmt_ci(lo: float, hi: float, dec: int = 1) -> str:
-    return f"$[{float(lo):.{dec}f}, {float(hi):.{dec}f}]$"
 
 
 def _horizon_picks(spec: CadenceSpec) -> tuple[int, int, int]:
@@ -1595,7 +1586,7 @@ def render_probabilistic_latex(
                 cells = [
                     METHOD_TEX_LABELS[mkey],
                     f"{float(row['coverage_95']):.1f}",
-                    _fmt_ci(float(row["coverage_95_ci_lo"]), float(row["coverage_95_ci_hi"])),
+                    _fmt_ci(float(row["coverage_95_ci_lo"]), float(row["coverage_95_ci_hi"]), 1),
                     f"{float(row['coverage_80']):.1f}",
                     f"{float(row['coverage_50']):.1f}",
                     f"{float(row['median_rel_width_95']):.2f}",

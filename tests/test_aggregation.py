@@ -7,7 +7,7 @@ synthetic data, including an entity that stops and resumes reporting; the
 detection of reporting gaps; regeneration of the committed CSVs and LaTeX
 macros; the claims made in the manuscript; the wiring of the manuscript, the
 bibliography, and the figure files; and the vector and 600 DPI raster exports
-of Figures 1 to 4.
+of Figures 1 to 4 and 6, drawn at the printed text width.
 """
 
 from __future__ import annotations
@@ -37,6 +37,30 @@ MAIN_FIGURES = (
     "parameter_drift_visualization",
     "forecasting_analysis_visualization",
 )
+_MEDIABOX = re.compile(rb"/MediaBox\s*\[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*\]")
+
+
+def assert_drawn_at_text_width(png: Path, pdf: Path) -> None:
+    """Check that a figure included unscaled is drawn at the printed text width.
+
+    Its fonts then print at their nominal size, and it never overflows the text: the
+    600 DPI PNG may exceed ``TEXT_WIDTH_IN`` by one pixel of rounding, and the PDF that
+    the manuscript includes (page width from its MediaBox, 72 bp to the inch) not at all.
+    Both must be at least 85% of the text width.
+    """
+    lower, upper = 0.85 * fs.TEXT_WIDTH_IN, fs.TEXT_WIDTH_IN
+    with Image.open(png) as im:
+        dpi = im.info["dpi"]
+        png_width_in = im.size[0] / dpi[0]
+    assert abs(dpi[0] - fs.PNG_DPI) < 1 and abs(dpi[1] - fs.PNG_DPI) < 1
+    assert lower < png_width_in <= upper + 1 / fs.PNG_DPI, (png.name, png_width_in)
+    data = pdf.read_bytes()
+    assert data[:5] == b"%PDF-"
+    boxes = _MEDIABOX.findall(data)
+    assert boxes, f"no MediaBox in {pdf.name}"
+    for x0, _, x1, _ in boxes:
+        pdf_width_in = (float(x1) - float(x0)) / 72
+        assert lower < pdf_width_in <= upper + 1e-6, (pdf.name, pdf_width_in)
 
 
 @pytest.fixture(scope="module")
@@ -218,10 +242,8 @@ def test_committed_outputs_match_a_fresh_run(result, stats) -> None:
     expected["days"] = expected["days"].astype(int)
     pd.testing.assert_frame_equal(events, expected, check_dtype=False)
     assert ab.LATEX_PATH.read_text(encoding="utf-8") == ab.render_latex(stats)
-    for suffix in (".png", ".pdf"):
-        assert ab.FIG_PATH.with_suffix(suffix).is_file()
-    with Image.open(ab.FIG_PATH) as im:
-        assert im.size[0] / im.info["dpi"][0] <= fs.TEXT_WIDTH_IN + 0.05
+    # Figure 6 is included unscaled, like Figures 1 to 4.
+    assert_drawn_at_text_width(ab.FIG_PATH.with_suffix(".png"), ab.FIG_PATH.with_suffix(".pdf"))
 
 
 def test_manuscript_claims_hold(stats) -> None:
@@ -256,10 +278,14 @@ def test_manuscript_is_wired_to_the_aggregation_macros() -> None:
         "aggregation\\_}\\allowbreak\\texttt{bias.py}",
     ):
         assert needle in article, needle
-    # Parenthetical (\citep) or, in APA author-year style, narrative (\citet) citation.
-    assert re.search(r"\\cite[pt]\{Rancati2025\}", article)
-    assert "@article{Rancati2025," in bib
-    assert re.search(r"doi\s*=\s*\{10\.1038/s41598-025-10132-9\}", bib)
+    assert "\\includegraphics{companion_figures/aggregation/aggregation_bias.pdf}" in article
+    # Parenthetical (\citep) or, in APA author-year style, narrative (\citet) citation,
+    # with or without optional arguments.
+    assert re.search(r"\\cite[pt](?:\[[^\]]*\])*\{Rancati2025\}", article)
+    # The DOI must belong to the Rancati2025 entry, whatever the field spacing.
+    entry = re.search(r"@article\{Rancati2025,.*?(?=\n@|\Z)", bib, flags=re.DOTALL)
+    assert entry is not None
+    assert re.search(r"\bdoi\s*=\s*\{10\.1038/s41598-025-10132-9\}", entry.group(0))
 
     names = re.findall(r"\\newcommand\{\\([A-Za-z]+)\}", macros)
     assert len(names) == len(set(names))
@@ -285,13 +311,6 @@ def test_manuscript_is_wired_to_the_aggregation_macros() -> None:
 def test_main_figures_have_vector_and_600_dpi_exports(stem) -> None:
     png = PAPER_DIR / "figures" / f"{stem}.png"
     pdf = PAPER_DIR / "figures" / f"{stem}.pdf"
-    assert pdf.is_file() and pdf.read_bytes()[:5] == b"%PDF-"
-    with Image.open(png) as im:
-        dpi = im.info["dpi"]
-        width_in = im.size[0] / dpi[0]
-    assert abs(dpi[0] - fs.PNG_DPI) < 1 and abs(dpi[1] - fs.PNG_DPI) < 1
-    # Drawn at the printed text width, so fonts keep their nominal size when included unscaled.
-    # No wider than the text (one pixel of rounding), so the figure never overflows.
-    assert 0.85 * fs.TEXT_WIDTH_IN < width_in <= fs.TEXT_WIDTH_IN + 1 / fs.PNG_DPI
+    assert_drawn_at_text_width(png, pdf)
     article = (PAPER_DIR / "article.tex").read_text(encoding="utf-8")
     assert f"\\includegraphics{{figures/{stem}.pdf}}" in article

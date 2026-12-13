@@ -77,6 +77,8 @@ DATE_MATCHED_PATH = (
 )
 # Relative tolerance for recomputed Monte Carlo quantiles across platforms.
 MC_CSV_REL_TOL = 1e-6
+# A negative zero in generated TeX: -0, -0.0, -0.00, ... (not -0.05, 2023-02-01, or 10--0.5).
+NEGATIVE_ZERO_RE = re.compile(r"(?<![0-9A-Za-z-])-0(?:\.0+)?(?![0-9.])")
 
 
 def _read_csv(path: Path) -> pd.DataFrame:
@@ -310,20 +312,23 @@ def test_simulate_latent_paths_handles_rank_deficient_covariance() -> None:
         simulate_latent_paths(bad_proc, 5, 10, np.random.default_rng(7))
 
 
-def test_simulate_latent_paths_without_lags_draws_around_the_intercept() -> None:
-    """A Stage 2 process with no lag (AIC may select k_ar = 0) is intercept plus noise.
+def test_simulate_latent_paths_without_lags_matches_independent_draws() -> None:
+    """A Stage 2 process with no lag is the intercept plus fresh correlated noise.
 
-    Built by hand, so that the zero-lag branch is covered whatever lag AIC
-    selects on the synthetic frames of the fallback-branch test below.
+    Every step must equal ``intercept + e_h @ chol.T`` with ``e_h`` the next
+    standard-normal block of the same generator and ``chol`` the Cholesky
+    factor of a non-diagonal covariance: no carry-over between steps, the
+    right transpose, and the constant column untouched.
     """
     intercept = np.array([-2.5, -4.0])
+    sigma_u = np.array([[0.04, 0.012], [0.012, 0.01]])
     proc = prb.LatentProcess(
         cols=("log_alpha", "rho", "omega"),
         varying_cols=("log_alpha", "omega"),
         const_values={"rho": -3.0},
         intercept=intercept,
         coefs=np.empty((0, 2, 2)),
-        sigma_u=np.diag([0.04, 0.01]),
+        sigma_u=sigma_u,
         history=np.empty((0, 2)),
         var_path="partial_var",
     )
@@ -334,20 +339,25 @@ def test_simulate_latent_paths_without_lags_draws_around_the_intercept() -> None
     assert np.array_equal(z0[:, :, 1], np.full((3, 6), -3.0))
     assert np.array_equal(z0[:, :, 2], np.full((3, 6), -4.0))
 
-    z = simulate_latent_paths(proc, 6, 4000, rng=np.random.default_rng(3))
+    n_paths, steps = 50, 6
+    z = simulate_latent_paths(proc, steps, n_paths, rng=np.random.default_rng(3))
+    ref_rng = np.random.default_rng(3)
+    chol = np.linalg.cholesky(sigma_u)
+    expected = np.stack(
+        [intercept + ref_rng.standard_normal((n_paths, 2)) @ chol.T for _ in range(steps)],
+        axis=1,
+    )
     assert np.all(z[:, :, 1] == -3.0)
-    draws = z[:, :, [0, 2]]
-    assert np.allclose(draws.mean(axis=(0, 1)), intercept, atol=0.01)
-    assert np.allclose(draws.var(axis=(0, 1)), [0.04, 0.01], rtol=0.05)
-    # No lag means no carry-over from one step to the next.
-    assert abs(float(np.corrcoef(draws[:, 0, 0], draws[:, 1, 0])[0, 1])) < 0.06
+    assert np.allclose(z[:, :, [0, 2]], expected, rtol=1e-12, atol=1e-12)
 
 
 def test_stage2_fallback_branches_zero_noise_parity_with_harness() -> None:
     """full_var, partial_var, autoreg, and constant branches match the harness.
 
-    The VAR branches choose their lag by AIC, so the test accepts any lag up to
-    the search bound and only requires the harness to select the same one; the
+    The VAR branches choose their lag by AIC, so with lag bound 2 the test
+    accepts any lag up to the bound and only requires the harness to select
+    the same one. With lag bound 0 AIC has no choice, which covers the zero-lag
+    branch of ``fit_latent_process`` whatever AIC selects at bound 2. The
     fixed-order autoregression and the constant branch have known lags.
     """
     df_tr = pd.DataFrame(
@@ -368,23 +378,26 @@ def test_stage2_fallback_branches_zero_noise_parity_with_harness() -> None:
     base_noise = rng.normal(0.0, 0.05, size=(100, 3)) + np.array([[-2.5, -2.5, -4.0]])
     idx = pd.date_range(end="2022-05-25", periods=100, freq="W-SUN")
 
-    cases: list[tuple[str, dict[str, float], int | None]] = [
-        ("full_var", {}, None),
-        ("partial_var", {"omega": -4.0}, None),
-        ("autoreg", {"rho": -2.5, "omega": -4.0}, 2),
-        ("constant", {"log_alpha": -2.5, "rho": -2.5, "omega": -4.0}, 0),
+    # (branch, constant columns, lag bound, expected lag or None for an AIC choice)
+    cases: list[tuple[str, dict[str, float], int, int | None]] = [
+        ("full_var", {}, 2, None),
+        ("full_var", {}, 0, 0),
+        ("partial_var", {"omega": -4.0}, 2, None),
+        ("partial_var", {"omega": -4.0}, 0, 0),
+        ("autoreg", {"rho": -2.5, "omega": -4.0}, 2, 2),
+        ("constant", {"log_alpha": -2.5, "rho": -2.5, "omega": -4.0}, 2, 0),
     ]
-    for expected_path, overrides, expected_k_ar in cases:
+    for expected_path, overrides, max_lag, expected_k_ar in cases:
         fit_df = pd.DataFrame(base_noise.copy(), index=idx, columns=["log_alpha", "rho", "omega"])
         for col, val in overrides.items():
             fit_df[col] = val
 
-        proc = prb.fit_latent_process(fit_df, 2)
+        proc = prb.fit_latent_process(fit_df, max_lag)
         assert proc.var_path == expected_path
         if expected_k_ar is not None:
             assert proc.k_ar == expected_k_ar
 
-        _, _, pt_c, pt_d, info = forecast_var_from_stage1(df_tr, fit_df, spec, variant, 2)
+        _, _, pt_c, pt_d, info = forecast_var_from_stage1(df_tr, fit_df, spec, variant, max_lag)
         assert proc.var_path == info["var_path"]
         assert proc.k_ar == info["selected_lag"]
         assert 0 <= proc.k_ar <= int(info["lag_bound"])
@@ -398,7 +411,7 @@ def test_stage2_fallback_branches_zero_noise_parity_with_harness() -> None:
             assert rel <= prb.MC_PARITY_REL_TOL
 
         sim = simulate_incident_paths(
-            df_tr, fit_df, spec, variant, 2, 25, np.random.default_rng(11)
+            df_tr, fit_df, spec, variant, max_lag, 25, np.random.default_rng(11)
         )
         assert sim["paths_cases"].shape == (25, spec.horizon)
         assert np.isfinite(sim["paths_cases"]).all() and (sim["paths_cases"] >= 0.0).all()
@@ -782,7 +795,7 @@ def test_manuscript_wiring_and_single_percentile_definition() -> None:
     assert "27-Scenario Ensemble Mean" not in fig_script
 
     # No committed number prints as a negative zero, standalone or as an interval bound.
-    assert not re.search(r"-0\.0+(?![0-9])", macros_tex)
+    assert not NEGATIVE_ZERO_RE.search(macros_tex)
 
 
 def test_number_formatters_are_shared_and_never_print_negative_zero() -> None:
@@ -797,7 +810,7 @@ def test_number_formatters_are_shared_and_never_print_negative_zero() -> None:
     assert rob._fmt_fixed(-0.4, 0) == "0"
     assert rob._fmt_signed(-0.004, 2) == "$0.00$"
     assert rob._fmt_signed(-0.0004, 3) == "$0.000$"
-    assert rob._fmt_signed(-0.04) == "$0.0$"
+    assert rob._fmt_signed(-0.04, 1) == "$0.0$"
     assert rob._fmt_ci(-0.0004, 0.5, 3) == "$[0.000, 0.500]$"
     assert rob._fmt_ci(-0.04, -0.001) == "$[-0.04, 0.00]$"
 
@@ -808,6 +821,28 @@ def test_number_formatters_are_shared_and_never_print_negative_zero() -> None:
     assert rob._fmt_ci(-0.02, 0.3) == "$[-0.02, 0.30]$"
     assert rob._fmt_fixed(float("nan"), 2) == "nan"
     assert rob._fmt_fixed(float("-inf"), 2) == "-inf"
+    with pytest.raises(ValueError, match="nonnegative"):
+        rob._fmt_fixed(1.0, -1)
+
+    # The adaptive interval rule does not depend on the order of a NaN bound.
+    assert rob._fmt_ci(float("nan"), 0.01) == "$[nan, 0.01]$"
+    assert rob._fmt_ci(0.01, float("nan")) == "$[0.01, nan]$"
+
+    # _fmt_signed has no default number of decimals, so no caller inherits one.
+    with pytest.raises(TypeError):
+        rob._fmt_signed(0.5)  # type: ignore[call-arg]
+
+    # The short branch of _fmt_num uses the same formatter in both scripts.
+    assert rob._fmt_num(-0.04, 1) == "0.0"
+    assert prb._fmt_num(-0.04, 1) == "0.0"
+    assert rob._fmt_num(-12.34, 1) == "-12.3"
+    assert prb._fmt_num(-12.34, 1) == "-12.3"
+
+    # The negative-zero pattern used on the committed macros.
+    for text in ("$-0$", "$-0.0$", "{-0.00}", "$[-0.000, 1.0]$"):
+        assert NEGATIVE_ZERO_RE.search(text), text
+    for text in ("$-0.05$", "$-0.5$", "2023-02-01", "10--0.5", "$0.00$"):
+        assert not NEGATIVE_ZERO_RE.search(text), text
 
 
 def test_reported_interval_claims_hold_in_the_committed_results() -> None:

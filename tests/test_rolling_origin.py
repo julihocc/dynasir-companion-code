@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -282,6 +283,8 @@ def test_summary_paired_diagnostics_and_latex_match_per_origin_csv() -> None:
 
     expected_tex = render_rolling_origin_latex(val_df, orig_df, sum_df, hz_df, pair_df, diag_df)
     assert LATEX_PATH.read_text(encoding="utf-8") == expected_tex
+    # No number prints as a negative zero (-0, -0.0, -0.00, ...), standalone or as a bound.
+    assert not re.search(r"(?<![0-9A-Za-z-])-0(?:\.0+)?(?![0-9.])", expected_tex)
 
 
 def test_primary_family_definition_and_holm_adjustment() -> None:

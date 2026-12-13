@@ -1948,7 +1948,7 @@ def _fmt_num(val: float, decimals: int = 1) -> str:
         return f"{int(round(v)):,}"
     if abs(v) >= 1000.0:
         return f"{v:,.{decimals}f}"
-    return f"{v:.{decimals}f}"
+    return _fmt_fixed(v, decimals)
 
 
 def _fmt_p(p: float) -> str:
@@ -1972,20 +1972,24 @@ def _fmt_fixed(value: float, dec: int) -> str:
     Input: a real number and a number of decimals ``dec >= 0``. Output: the
     string that ``f"{value:.{dec}f}"`` gives, except that a value which rounds
     to zero prints without a sign (``-0.004`` with two decimals gives ``0.00``,
-    not ``-0.00``). Non-finite values print as Python formats them. This is the
-    one number formatter behind ``_fmt_signed`` and ``_fmt_ci`` here and in
-    ``probabilistic_rolling_benchmark.py``.
+    not ``-0.00``). Non-finite values print as Python formats them; a negative
+    ``dec`` raises ``ValueError``. This is the one number formatter behind
+    ``_fmt_signed``, ``_fmt_ci`` and the short branch of ``_fmt_num`` here and
+    in ``probabilistic_rolling_benchmark.py``.
     """
+    if int(dec) < 0:
+        raise ValueError(f"dec must be a nonnegative integer, got {dec}")
     text = f"{float(value):.{int(dec)}f}"
     if text.startswith("-") and float(text) == 0.0:
         text = text[1:]
     return text
 
 
-def _fmt_signed(value: float, dec: int = 1) -> str:
+def _fmt_signed(value: float, dec: int) -> str:
     """Signed number in math mode (a text-mode hyphen is not a minus sign).
 
-    Input: a real number and a number of decimals. Output: ``$x$`` with ``x``
+    Input: a real number and a number of decimals, always given explicitly so
+    that no caller inherits another script's default. Output: ``$x$`` with ``x``
     from ``_fmt_fixed``, so a value that rounds to zero prints without a sign
     (``$0.0$`` with one decimal).
     """
@@ -2001,7 +2005,7 @@ def _fmt_ci(lo: float, hi: float, dec: int | None = None) -> str:
     that rounds to zero prints without a sign.
     """
     if dec is None:
-        dec = 2 if min(abs(float(lo)), abs(float(hi))) < 0.05 else 1
+        dec = 2 if abs(float(lo)) < 0.05 or abs(float(hi)) < 0.05 else 1
     return f"$[{_fmt_fixed(lo, dec)}, {_fmt_fixed(hi, dec)}]$"
 
 
@@ -2137,7 +2141,7 @@ def render_rolling_origin_latex(
                     pr = pair_idx.loc[(cad_id, ttype, ref_key, comp_key, metric)]
                     pbase = f"Roll{ctag}{ttag}{rtag}Vs{cmtag}{mname}"
                     macro(f"{pbase}Win", f"{float(pr['win_rate_pct']):.1f}")
-                    macro(f"{pbase}Diff", _fmt_signed(pr["mean_diff"]))
+                    macro(f"{pbase}Diff", _fmt_signed(pr["mean_diff"], 1))
                     macro(f"{pbase}CI", _fmt_ci(pr["ci95_lo"], pr["ci95_hi"]))
                     macro(f"{pbase}WilcoxP", _fmt_p_prose(pr["wilcoxon_p"]))
                     macro(f"{pbase}DmP", _fmt_p_prose(pr["dm_p"]))
@@ -2150,7 +2154,7 @@ def render_rolling_origin_latex(
     macro("RollPrimaryFamilySize", str(int(len(prim))))
     macro("RollPrimaryHolmSignificant", str(int((prim["dm_p_holm"] < 0.05).sum())))
     macro("RollPrimaryUnadjustedSignificant", str(int((prim["dm_p"] < 0.05).sum())))
-    macro("RollPrimaryMaxLagOneAutocorr", f"{float(prim['lag1_autocorr'].max()):.2f}")
+    macro("RollPrimaryMaxLagOneAutocorr", _fmt_fixed(prim["lag1_autocorr"].max(), 2))
     macro("RollPrimaryBartlettFallbacks", str(int((prim["dm_kernel"] != "rectangular").sum())))
 
     def _p_bound(value: float, sub: str, relation: str) -> str:
@@ -2408,7 +2412,7 @@ def render_rolling_origin_latex(
                     kern = "" if pr["dm_kernel"] == "rectangular" else r"$^{\dagger}$"
                     rows_tex.append(
                         f"{cad_lbl} & {pair_short[comp_k]} vs.\\ {pair_short[ref_k]} & {out_lbl} & "
-                        f"{_fmt_signed(pr['mean_diff'])} & "
+                        f"{_fmt_signed(pr['mean_diff'], 1)} & "
                         f"{_fmt_ci(pr['ci95_lo'], pr['ci95_hi'])} & "
                         f"{float(pr['win_rate_pct']):.1f} & "
                         f"{_fmt_signed(pr['dm_stat'], 2)}{kern} & "

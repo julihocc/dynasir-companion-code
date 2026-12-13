@@ -109,6 +109,7 @@ from rolling_origin_benchmark import (  # noqa: E402
     CadenceSpec,
     _atomic_write,
     _fmt_ci,
+    _fmt_fixed,
     _fmt_signed,
     _read_committed_csv,
     build_origins,
@@ -1400,7 +1401,7 @@ def _fmt_num(val: float, decimals: int = 1) -> str:
         return "$\\infty$"
     if abs(v) >= 1000.0:
         return f"{int(round(v)):,}"
-    return f"{v:.{decimals}f}"
+    return _fmt_fixed(v, decimals)
 
 
 def _fmt_p(p: float) -> str:

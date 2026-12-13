@@ -7,6 +7,11 @@ configuration and date-matched predictions as benchmark_static_vs_dynamic.py:
 - parameter_drift_visualization.png (Fig 3: estimated alpha(t) vs training mean)
 - forecasting_analysis_visualization.png (Fig 4: 12-step forecast vs actual with
   the VAR Monte Carlo percentile bands of probabilistic_rolling_benchmark.py)
+
+Every figure is drawn at the printed text width with the shared style of
+figure_style.py (#14, R2.6) and written twice: a vector PDF, which the
+manuscript includes, and a 600 DPI PNG. Figure 3 marks the reporting changes
+of the global aggregate found by aggregation_bias.py (R3.6).
 """
 
 from __future__ import annotations
@@ -22,6 +27,9 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+from matplotlib.ticker import FuncFormatter
 
 warnings.filterwarnings("ignore")
 
@@ -29,6 +37,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from figure_style import OI, TEXT_WIDTH_IN, apply_style, save_figure  # noqa: E402
 from frozen_owid_loader import SUBMITTED_END_DATE, load_frozen_owid  # noqa: E402
 
 try:
@@ -66,194 +75,176 @@ def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
     return core, full
 
 
+ONSET_COLOR = "#E5E5E5"
+
+
+@FuncFormatter
+def _day_month(x: float, pos: int | None = None) -> str:
+    """Tick label such as "8 Feb"; strftime's "%-d" is not available on Windows."""
+    d = mdates.num2date(x)
+    return f"{d.day} {d:%b}"
+
+
+def _onset_end(full: pd.DataFrame) -> pd.Timestamp:
+    """Last day of the onset weeks in which the recovery rate is still at its lower clip.
+
+    In the first weeks of 2020 the delay-reconstructed recovered count is
+    negative, so beta(t) is clipped (Section 2.1 and Supplementary Note on the
+    reconstruction); these days are shaded in Figures 1 to 3.
+    """
+    clipped = full["beta"] <= 1e-9
+    early = clipped.loc[: full.index[0] + pd.Timedelta(days=120)]
+    return early[early].index.max() if early.any() else full.index[0]
+
+
+def _reporting_events() -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Start of the May 2023 reporting stop and the date Brazil resumed (aggregation_bias.py)."""
+    import aggregation_bias as agg
+
+    events = agg.reporting_events(agg.load_entity_series(verify=False))
+    gaps = events[events["event"] == "gap"]
+    stops = gaps[gaps["entity"].isin(["BRA", "JPN", "MEX", "USA"]) & gaps["date"].str.startswith("2023-05")]
+    bra = gaps[(gaps["entity"] == "BRA") & (gaps["resume"] != "")]
+    return pd.Timestamp(stops["date"].min()), pd.Timestamp(bra["resume"].iloc[0])
+
+
+def _date_axis(ax, years: bool = True) -> None:
+    if years:
+        ax.xaxis.set_major_locator(mdates.YearLocator())
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y"))
+        ax.xaxis.set_minor_locator(mdates.MonthLocator(bymonth=(4, 7, 10)))
+
+
+def _mark_split(ax, forecast_start: pd.Timestamp, onset_end: pd.Timestamp, start: pd.Timestamp) -> None:
+    ax.axvspan(start, onset_end, color=ONSET_COLOR, lw=0, zorder=0)
+    ax.axvline(forecast_start, color=OI["purple"], ls="--", lw=0.9, zorder=1)
+
+
 def fig_compartments(full: pd.DataFrame, n_fit: int) -> None:
     """Fig 1: SIRD compartments (S, I, R, D) over the full observed history."""
     print("Figure 1: SIRD compartments...")
+    apply_style()
     dates = full.index
     forecast_start = dates[n_fit]
 
     panels = [
-        ("S", r"Derived Susceptible $\hat{S}(t) = N(t) - C(t)$", "#00B3B3"),
-        ("I", r"Delay-Reconstructed Infected $\hat{I}(t)$ ($L=14$d proxy)", "#FF6B6B"),
-        ("R", r"Delay-Reconstructed Recovered $\hat{R}(t)$ ($L=14$d proxy)", "#7ED321"),
-        ("D", r"Observed Deceased $D(t)$ (7-day smoothed)", "#2D3748"),
+        ("S", 1e9, r"(a) Susceptible $\hat{S}(t) = N(t) - C(t)$", "Billions", OI["blue"]),
+        ("I", 1e6, r"(b) Active infections $\hat{I}(t)$, $L = 14$ d", "Millions", OI["vermillion"]),
+        ("R", 1e6, r"(c) Recovered $\hat{R}(t)$, $L = 14$ d", "Millions", OI["green"]),
+        ("D", 1e6, r"(d) Cumulative deaths $D(t)$", "Millions", OI["black"]),
     ]
 
-    fig, axes = plt.subplots(2, 2, figsize=(15, 10))
-    fig.suptitle(
-        "SIRD Compartments Over Time (Observed vs. Delay-Reconstructed Proxies, L=14d)",
-        fontsize=15,
-        fontweight="bold",
-    )
+    fig, axes = plt.subplots(2, 2, figsize=(TEXT_WIDTH_IN, 4.3), sharex=True)
+    for ax, (col, scale, title, unit, color) in zip(axes.flat, panels):
+        ax.axvline(forecast_start, color=OI["purple"], ls="--", lw=0.9, zorder=1)
+        ax.plot(dates, full[col].to_numpy() / scale, color=color, lw=1.2)
+        ax.set_title(title)
+        ax.set_ylabel(unit)
+        _date_axis(ax)
+        ax.set_xlim(dates[0], dates[-1])
 
-    for idx, (col, title, color) in enumerate(panels):
-        ax = axes[idx // 2, idx % 2]
-        ax.plot(dates, full[col].values, color=color, linewidth=2.0, label=title)
-        ax.axvline(
-            forecast_start,
-            color="purple",
-            linestyle="--",
-            linewidth=1.5,
-            alpha=0.5,
-            label="Forecast Start",
-        )
-        ax.set_title(title, fontsize=13, fontweight="bold")
-        ax.set_ylabel("Population Count", fontsize=12)
-        ax.set_xlabel("Date", fontsize=12)
-        ax.grid(True, alpha=0.3)
-        ax.legend(loc="best", fontsize=9)
-        ax.ticklabel_format(style="scientific", axis="y", scilimits=(0, 0))
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=6))
-        ax.tick_params(axis="x", rotation=45, labelsize=9)
-        ax.margins(x=0.01)
-
-    plt.tight_layout()
-    out = FIGURES_DIR / "sird_compartments_visualization.png"
-    plt.savefig(out, dpi=300, bbox_inches="tight")
-    plt.close()
-    print(f"  saved {out.name}")
+    handles = [
+        Line2D([], [], color=OI["purple"], ls="--", lw=0.9,
+               label=f"Training end ({dates[n_fit - 1].day} {dates[n_fit - 1]:%b %Y})"),
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=1, bbox_to_anchor=(0.5, 0.0))
+    fig.tight_layout(rect=(0, 0.04, 1, 1))
+    save_figure(fig, FIGURES_DIR / "sird_compartments_visualization.png")
+    print("  saved sird_compartments_visualization.png/.pdf")
 
 
 def fig_rates(full: pd.DataFrame, n_fit: int) -> None:
-    """Fig 2: time-varying alpha/beta/gamma with 7-day average and +/-1 SD band."""
+    """Fig 2: time-varying alpha, beta, gamma: daily estimates and the 14-day trailing mean of Figure 3."""
     print("Figure 2: time-dependent rates...")
+    apply_style()
     dates = full.index
-    rate_info = {
-        "alpha": (
-            "#E74C3C",
-            r"$\alpha(t)$ - Infection Rate",
-            "Rate of transmission from susceptible to infected",
-        ),
-        "beta": (
-            "#3498DB",
-            r"$\beta(t)$ - Recovery Rate",
-            "Rate of recovery from infected to recovered",
-        ),
-        "gamma": (
-            "#9B59B6",
-            r"$\gamma(t)$ - Mortality Rate",
-            "Rate of mortality from infected to deceased",
-        ),
-    }
+    forecast_start = dates[n_fit]
+    onset_end = _onset_end(full)
+    after_onset = full.loc[onset_end + pd.Timedelta(days=1):]
 
-    fig, axes = plt.subplots(3, 1, figsize=(14, 12))
-    fig.suptitle("Time-Dependent Epidemiological Rates", fontsize=16, fontweight="bold")
-
-    for i, (rate, (color, label, desc)) in enumerate(rate_info.items()):
-        ax = axes[i]
+    panels = [
+        ("alpha", r"(a) Infection rate $\alpha(t)$", OI["vermillion"]),
+        ("beta", r"(b) Recovery rate $\beta(t)$", OI["blue"]),
+        ("gamma", r"(c) Mortality rate $\gamma(t)$", OI["black"]),
+    ]
+    fig, axes = plt.subplots(3, 1, figsize=(TEXT_WIDTH_IN, 5.4), sharex=True)
+    for ax, (rate, title, color) in zip(axes, panels):
         series = full[rate]
-        ax.plot(dates, series.values, color=color, linewidth=1.5, alpha=0.55, label=label)
-        rolling = series.rolling(window=7, center=True).mean()
-        ax.plot(
-            dates,
-            rolling.values,
-            color=color,
-            linewidth=2.5,
-            alpha=0.9,
-            linestyle="--",
-            label=f"{label} (7-day avg)",
-        )
+        trailing = series.rolling(window=14).mean()
+        _mark_split(ax, forecast_start, onset_end, dates[0])
+        ax.plot(dates, series.to_numpy(), color=color, lw=0.5, alpha=0.35)
+        ax.plot(dates, trailing.to_numpy(), color=color, lw=1.1)
+        # Axis limit from the days after the onset weeks; onset values above it are cut.
+        settled = after_onset.index[after_onset.index > onset_end + pd.Timedelta(days=14)]
+        upper = 1.12 * float(np.nanquantile(after_onset[rate], 0.995))
+        upper = max(upper, 1.05 * float(trailing.loc[settled].max()))
+        ax.set_ylim(0.0, upper)
+        ax.set_title(title)
+        ax.set_ylabel("Per day")
+        _date_axis(ax)
+    axes[-1].set_xlim(dates[0], dates[-1])
 
-        mean_val = series.mean()
-        std_val = series.std()
-        ax.axhline(
-            mean_val,
-            color=color,
-            linestyle=":",
-            alpha=0.5,
-            label=f"Mean: {mean_val:.4f}",
-        )
-        ax.fill_between(
-            dates,
-            mean_val - std_val,
-            mean_val + std_val,
-            color=color,
-            alpha=0.1,
-            label=r"$\pm 1$ SD",
-        )
-
-        ax.set_title(f"{label}\n{desc}", fontsize=13, fontweight="bold")
-        ax.set_ylabel("Rate Value", fontsize=12)
-        ax.grid(True, alpha=0.3)
-        ax.legend(loc="best", fontsize=9)
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-        ax.xaxis.set_major_locator(mdates.MonthLocator(interval=6))
-        ax.tick_params(axis="x", rotation=45, labelsize=10)
-        ax.margins(x=0.01)
-        if i < 2:
-            ax.tick_params(axis="x", labelbottom=False)
-
-    axes[2].set_xlabel("Date", fontsize=12)
-    plt.tight_layout()
-    out = FIGURES_DIR / "time_dependent_rates_visualization.png"
-    plt.savefig(out, dpi=300, bbox_inches="tight")
-    plt.close()
-    print(f"  saved {out.name}")
+    handles = [
+        Line2D([], [], color=OI["grey"], lw=0.5, alpha=0.6, label="Daily estimate"),
+        Line2D([], [], color=OI["grey"], lw=1.1, label="14-day trailing mean"),
+        Patch(facecolor=ONSET_COLOR, label=r"Onset weeks ($\beta(t)$ clipped; values cut)"),
+        Line2D([], [], color=OI["purple"], ls="--", lw=0.9,
+               label=f"Training end ({dates[n_fit - 1].day} {dates[n_fit - 1]:%b %Y})"),
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.0), columnspacing=1.6)
+    fig.tight_layout(rect=(0, 0.065, 1, 1), h_pad=0.4)
+    save_figure(fig, FIGURES_DIR / "time_dependent_rates_visualization.png")
+    print("  saved time_dependent_rates_visualization.png/.pdf")
 
 
 def fig_parameter_drift(full: pd.DataFrame, n_fit: int) -> None:
     """Fig 3: Estimated transmission rate drift relative to training-window mean."""
     print("Figure 3: parameter drift...")
+    apply_style()
     dates = full.index
     alpha_smooth = full["alpha"].rolling(14).mean()
     alpha_train_mean = float(alpha_smooth.iloc[:n_fit].mean())
     forecast_start = dates[n_fit]
+    onset_end = _onset_end(full)
+    stop_2023, bra_resume = _reporting_events()
 
-    fig, ax = plt.subplots(figsize=(14, 8))
-    ax.plot(
-        dates,
-        alpha_smooth.values,
-        color="#1D4ED8",
-        linewidth=2.5,
-        alpha=0.9,
-        label=r"Estimated $\alpha(t)$ (14-day trailing MA)",
-    )
-    ax.axhline(
-        alpha_train_mean,
-        color="#DC2626",
-        linestyle="--",
-        linewidth=2.5,
-        alpha=0.9,
-        label=rf"Training-window mean $\bar{{\alpha}}_{{\mathrm{{train}}}} = {alpha_train_mean:.4f}$",
-    )
-    ax.fill_between(
-        dates,
-        alpha_train_mean,
-        alpha_smooth.values,
-        where=(alpha_smooth.values > alpha_train_mean),
-        alpha=0.25,
-        color="#16A34A",
-        label=r"Static mean < Estimated $\alpha(t)$",
-    )
-    ax.fill_between(
-        dates,
-        alpha_train_mean,
-        alpha_smooth.values,
-        where=(alpha_smooth.values < alpha_train_mean),
-        alpha=0.25,
-        color="#EF4444",
-        label=r"Static mean > Estimated $\alpha(t)$",
-    )
-    ax.axvline(
-        forecast_start,
-        color="#7E22CE",
-        linestyle="--",
-        linewidth=2.0,
-        alpha=0.65,
-        label=f"Forecast Start ({forecast_start.strftime('%Y-%m-%d')})",
-    )
+    fig, ax = plt.subplots(figsize=(TEXT_WIDTH_IN, 2.9))
+    ax.axvspan(dates[0], onset_end, color=ONSET_COLOR, lw=0, zorder=0)
+    values = alpha_smooth.to_numpy()
+    ax.fill_between(dates, alpha_train_mean, values, where=values > alpha_train_mean,
+                    color=OI["orange"], alpha=0.45, lw=0, label=r"Estimated $\alpha(t)$ above the training mean")
+    ax.fill_between(dates, alpha_train_mean, values, where=values < alpha_train_mean,
+                    color=OI["skyblue"], alpha=0.55, lw=0, label=r"Estimated $\alpha(t)$ below the training mean")
+    ax.plot(dates, values, color=OI["blue"], lw=1.0,
+            label=r"Estimated $\alpha(t)$ (14-day trailing mean)")
+    ax.axhline(alpha_train_mean, color=OI["black"], ls="--", lw=1.0,
+               label=rf"Training-window mean $\bar{{\alpha}}_{{\mathrm{{train}}}} = {alpha_train_mean:.4f}$")
 
-    ax.set_title("Estimated Transmission Rate Drift vs. Training-Window Mean", fontsize=14, fontweight="bold")
-    ax.set_ylabel(r"Estimated Transmission Rate $\alpha(t)$", fontsize=12)
-    ax.set_xlabel("Date", fontsize=12)
-    ax.legend(loc="best", fontsize=10)
-    ax.grid(True, alpha=0.3)
-    plt.tight_layout()
-    out = FIGURES_DIR / "parameter_drift_visualization.png"
-    plt.savefig(out, dpi=300, bbox_inches="tight")
-    plt.close()
-    print(f"  saved {out.name}")
+    upper = 0.25
+    ax.set_ylim(0.0, upper)
+    onset_peak = float(np.nanmax(values[dates <= onset_end + pd.Timedelta(days=14)]))
+    if onset_peak > upper:
+        ax.annotate(f"onset values\nup to {onset_peak:.2f}", xy=(dates[20], upper), xytext=(14, -4),
+                    textcoords="offset points", ha="left", va="top", fontsize=6.5)
+    for when, label, color, ls, side, y in (
+        (forecast_start, f"Training end\n({dates[n_fit - 1].day} {dates[n_fit - 1]:%b %Y})", OI["purple"], "--",
+         "left", upper),
+        (stop_2023, "May 2023: Brazil, Japan,\nMexico, United States\nstop reporting", OI["grey"], ":",
+         "left", upper),
+        (bra_resume, "Brazil resumes\nreporting", OI["green"], ":", "right", 0.17),
+    ):
+        ax.axvline(when, color=color, ls=ls, lw=0.9)
+        ax.annotate(label, xy=(when, y), xytext=(-3 if side == "right" else 3, -3),
+                    textcoords="offset points", ha=side, va="top", fontsize=6.5,
+                    bbox={"boxstyle": "square,pad=0.1", "fc": "white", "ec": "none", "alpha": 0.85})
+
+    ax.set_ylabel(r"$\alpha(t)$ per day")
+    _date_axis(ax)
+    ax.set_xlim(dates[0], dates[-1])
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=2, columnspacing=1.2)
+    fig.tight_layout()
+    save_figure(fig, FIGURES_DIR / "parameter_drift_visualization.png")
+    print("  saved parameter_drift_visualization.png/.pdf")
 
 
 def load_forecast_panel_data(
@@ -314,117 +305,47 @@ def fig_forecast(
     df = load_forecast_panel_data(date_matched_path, mc_bands_path)
     dates = pd.to_datetime(df["date"])
     n_paths = int(df["n_paths"].iloc[0])
+    apply_style()
 
     panels = [
-        (
-            "inc_cases",
-            "obs_inc_cases",
-            "dynasir_central_inc_cases",
-            "#E53E3E",
-            "#9B2C2C",
-            "New Confirmed Cases - 12-Step Forecast",
-            "New cases (count / day)",
-            "Observed (7-day smoothed)",
-        ),
-        (
-            "inc_deaths",
-            "obs_inc_deaths",
-            "dynasir_central_inc_deaths",
-            "#2D3748",
-            "#4A5568",
-            "New Deaths - 12-Step Forecast",
-            "New deaths (count / day)",
-            "Observed (7-day smoothed)",
-        ),
-        (
-            "active_I",
-            "obs_active_I",
-            "dynasir_central_active_I",
-            "#D69E2E",
-            "#975A16",
-            r"Reconstructed Active Infected $\hat{I}(t)$ ($L=14$d proxy)",
-            r"Reconstructed $\hat{I}(t)$ (count)",
-            "Reconstructed Proxy (7-day smoothed, L=14d)",
-        ),
+        ("inc_cases", "obs_inc_cases", "dynasir_central_inc_cases", 1e3,
+         "(a) New cases", "Thousands per day"),
+        ("inc_deaths", "obs_inc_deaths", "dynasir_central_inc_deaths", 1.0,
+         "(b) New deaths", "Per day"),
+        ("active_I", "obs_active_I", "dynasir_central_active_I", 1e3,
+         r"(c) Active infections $\hat{I}(t)$", "Thousands"),
     ]
+    color = OI["blue"]
 
-    fig, axes = plt.subplots(1, 3, figsize=(24, 8))
-    fig.suptitle(
-        "COVID-19 12-Step Held-Out Forecast vs. Observed Incidence and Reconstructed Prevalence (8-19 Feb 2025)",
-        fontsize=18,
-        fontweight="bold",
-        y=0.98,
-    )
-
-    for idx, (prefix, obs_col, central_col, color, median_color, title, ylabel, obs_label) in enumerate(
-        panels
-    ):
-        ax = axes[idx]
-        ax.fill_between(
-            dates,
-            df[f"mc_{prefix}_q025"],
-            df[f"mc_{prefix}_q975"],
-            color=color,
-            alpha=0.15,
-            label=f"2.5th-97.5th percentile (VAR Monte Carlo, M = {n_paths})",
-            zorder=1,
-        )
-        ax.fill_between(
-            dates,
-            df[f"mc_{prefix}_q250"],
-            df[f"mc_{prefix}_q750"],
-            color=color,
-            alpha=0.30,
-            label="25th-75th percentile (VAR Monte Carlo)",
-            zorder=2,
-        )
-        ax.plot(
-            dates,
-            df[central_col],
-            color=color,
-            linewidth=3.0,
-            linestyle="--",
-            label="Central Forecast (point|point|point)",
-            zorder=3,
-        )
-        ax.plot(
-            dates,
-            df[f"mc_{prefix}_q500"],
-            color=median_color,
-            linewidth=2.0,
-            linestyle=":",
-            label="Monte Carlo median",
-            zorder=4,
-        )
-        ax.plot(
-            dates,
-            df[obs_col],
-            color="#1A202C",
-            linewidth=3.0,
-            marker="o",
-            markersize=5,
-            markerfacecolor="white",
-            markeredgecolor="#1A202C",
-            label=obs_label,
-            zorder=5,
-        )
-
-        ax.set_title(title, fontsize=14, fontweight="bold")
-        ax.set_ylabel(ylabel, fontsize=13, fontweight="bold")
-        ax.set_xlabel("Date", fontsize=13, fontweight="bold")
-        ax.grid(True, alpha=0.3)
-        ax.legend(loc="best", fontsize=9)
-        ax.ticklabel_format(style="scientific", axis="y", scilimits=(0, 0))
-        ax.xaxis.set_major_formatter(mdates.DateFormatter("%m/%d"))
-        ax.xaxis.set_major_locator(mdates.DayLocator(interval=2))
-        ax.tick_params(axis="x", rotation=45, labelsize=10)
+    fig, axes = plt.subplots(1, 3, figsize=(TEXT_WIDTH_IN, 2.55))
+    for ax, (prefix, obs_col, central_col, scale, title, ylabel) in zip(axes, panels):
+        ax.fill_between(dates, df[f"mc_{prefix}_q025"] / scale, df[f"mc_{prefix}_q975"] / scale,
+                        color=color, alpha=0.16, lw=0, zorder=1)
+        ax.fill_between(dates, df[f"mc_{prefix}_q250"] / scale, df[f"mc_{prefix}_q750"] / scale,
+                        color=color, alpha=0.34, lw=0, zorder=2)
+        ax.plot(dates, df[central_col] / scale, color=color, lw=1.3, ls="--", zorder=3)
+        ax.plot(dates, df[f"mc_{prefix}_q500"] / scale, color=OI["vermillion"], lw=1.0, ls=":", zorder=4)
+        ax.plot(dates, df[obs_col] / scale, color=OI["black"], lw=1.1, marker="o", ms=2.6,
+                mfc="white", mec=OI["black"], mew=0.8, zorder=5)
+        ax.set_title(title)
+        ax.set_ylabel(ylabel)
+        ax.set_ylim(bottom=0.0)
+        ax.xaxis.set_major_locator(mdates.DayLocator(bymonthday=(8, 12, 16)))
+        ax.xaxis.set_major_formatter(_day_month)
         ax.margins(x=0.02)
 
-    plt.tight_layout()
-    out = FIGURES_DIR / "forecasting_analysis_visualization.png"
-    plt.savefig(out, dpi=300, bbox_inches="tight")
-    plt.close()
-    print(f"  saved {out.name}")
+    handles = [
+        Line2D([], [], color=OI["black"], lw=1.1, marker="o", ms=2.6, mfc="white", mew=0.8,
+               label="Observed (a, b); reconstructed proxy, $L = 14$ d (c)"),
+        Line2D([], [], color=color, lw=1.3, ls="--", label="Central VAR forecast"),
+        Patch(facecolor=color, alpha=0.16, label=f"2.5th to 97.5th percentile (uncalibrated, $M = {n_paths}$)"),
+        Line2D([], [], color=OI["vermillion"], lw=1.0, ls=":", label="Monte Carlo median"),
+        Patch(facecolor=color, alpha=0.34, label="25th to 75th percentile"),
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.0), columnspacing=2.0)
+    fig.tight_layout(rect=(0, 0.2, 1, 1), w_pad=0.8)
+    save_figure(fig, FIGURES_DIR / "forecasting_analysis_visualization.png")
+    print("  saved forecasting_analysis_visualization.png/.pdf")
 
 
 def main() -> None:

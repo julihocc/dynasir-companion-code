@@ -184,6 +184,41 @@ A full run takes about five minutes on four cores. Random streams are seeded per
 - `single_origin_mc_bands.csv`: Monte Carlo percentile bands for Table 1 and Figure 4
 - `probabilistic_evaluation.png` (Supplementary Fig. S10) and `paper/generated/probabilistic_metrics.tex`
 
+### 6. `regenerate_main_figures.py` and `figure_style.py`
+
+**Purpose**: Figures 1 to 4 of the manuscript, redesigned for readability (Issue `#14`; `R2.6`, `R3.8`, `R3.m3`).
+
+**What it does**:
+- Draws the compartments (Figure 1), the recovered rates (Figure 2), the transmission-rate drift (Figure 3), and the single-origin forecast with its VAR Monte Carlo bands (Figure 4) from the submitted global series and the committed benchmark outputs
+- `figure_style.py` holds the shared style: figures drawn at the printed text width (6.27 in, A4 with 1 in margins), 7 to 8.5 pt fonts, the Okabe-Ito colourblind-safe palette, and exports to PDF (embedded TrueType fonts, no timestamps) and to PNG at 600 DPI
+- Figure 2 shows daily estimates with 14-day trailing means and shades the onset weeks; Figure 3 marks the end of the training window and the changes in the set of reporting countries (May 2023 stop, Brazil's return), taken from `aggregation_bias.py`; Figure 4 labels its percentile bands as uncalibrated
+
+**Usage**:
+```bash
+python regenerate_main_figures.py
+```
+
+**Output** (`paper/figures/`): `sird_compartments_visualization`, `time_dependent_rates_visualization`, `parameter_drift_visualization`, and `forecasting_analysis_visualization`, each as `.pdf` (included by `article.tex`) and `.png`.
+
+### 7. `aggregation_bias.py`
+
+**Purpose**: Country mix behind the global transmission rate of Figure 3 (Issue `#14`; `R3.6`, comparison with Rancati et al., 2025).
+
+**What it does**:
+- Splits the global aggregate into the six countries of the panel and the rest of the world (global minus the six countries) and runs every entity through the Stage 1 reconstruction of Figures 1 to 3 (window 7, recovery lag 14 days)
+- Checks that reconstructed active infections and case increments add up across entities and that the global rate equals the mean of the entity rates weighted by their shares of active infections, up to a factor `1 + I/S`
+- Decomposes the change of the weighted mean rate over 7, 14, 28, and 56 days into within-entity and composition terms (symmetric shift-share, exact), carrying forward the rate of an entity without active infections, and reports the composition share of the training window, of the period after it, and of the whole window; the rest of the world is one entity, so the share is a lower bound
+- Lists first reports and reporting gaps of at least 28 days per country, and derives every number quoted in the manuscript
+
+**Usage**:
+```bash
+python aggregation_bias.py   # about five seconds
+```
+
+**Output** (`paper/companion_figures/aggregation/`):
+- `aggregation_daily.csv`, `aggregation_decomposition.csv`, `aggregation_reporting.csv`
+- `aggregation_bias.pdf` and `aggregation_bias.png` (the last figure of the manuscript) and `paper/generated/aggregation_metrics.tex`
+
 ## Requirements
 
 ```

@@ -189,4 +189,4 @@ def test_single_source_recovery_lag_artifacts_and_disclosures() -> None:
         assert required_token in si_tex, f"Missing '{required_token}' in paper/supplementary_information.tex"
 
     fig_script = (SCRIPTS_DIR / "regenerate_main_figures.py").read_text(encoding="utf-8")
-    assert "Reconstructed Proxy (7-day smoothed, L=14d)" in fig_script
+    assert "reconstructed proxy, $L = 14$ d" in fig_script

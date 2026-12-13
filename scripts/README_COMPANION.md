@@ -222,7 +222,7 @@ python aggregation_bias.py   # about five seconds
 ## Requirements
 
 ```
-dynasir>=1.0.0
+dynasir>=1.1.0
 numpy
 pandas
 matplotlib
@@ -236,6 +236,8 @@ Install with:
 ```bash
 pip install dynasir numpy pandas matplotlib seaborn scipy scikit-learn statsmodels
 ```
+
+The scripts themselves run with `dynasir` 1.0.0; `tests/test_library_parity.py` needs 1.1.0, the release that ships the forecaster of the manuscript as `dynasir.models.constrained.ConstrainedSIRDModel`.
 
 ## Integration with Paper
 
@@ -256,6 +258,8 @@ Table 2 caption:
 > "Comparison of forecasting accuracy across dynamic SIRD, static SIRD, naive persistence, ARIMA incidence, and linear-trend baselines under the same 12-step held-out protocol."
 
 ## Reproducibility
+
+**Parity with the `dynasir` library**: the manuscript numbers come from these scripts. Release 1.1.0 of `dynasir` ships the same stick-breaking forecaster as `ConstrainedSIRDModel`, and `tests/test_library_parity.py` checks on every test run that the library reproduces the harness: identical Stage 1 frames and Stage 2 fit rows, the same Stage 2 path and lag, and bit-identical point forecasts and Monte Carlo paths from the same seed. It covers the first, middle, and last validation and test origins of both global cadences and a sample of the country and influenza panel (windows 1 to 3, including the partial-VAR fallback of the influenza series).
 
 These scripts use:
 - **Our World in Data**: Publicly available COVID-19 dataset

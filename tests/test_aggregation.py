@@ -253,12 +253,13 @@ def test_manuscript_is_wired_to_the_aggregation_macros() -> None:
         r"\label{eq:agg_identity}",
         r"\label{eq:agg_decomposition}",
         "companion_figures/aggregation/aggregation_bias.pdf",
-        r"\citep{Rancati2025}",
         "aggregation\\_}\\allowbreak\\texttt{bias.py}",
     ):
         assert needle in article, needle
+    # Parenthetical (\citep) or, in APA author-year style, narrative (\citet) citation.
+    assert re.search(r"\\cite[pt]\{Rancati2025\}", article)
     assert "@article{Rancati2025," in bib
-    assert "doi={10.1038/s41598-025-10132-9}" in bib
+    assert re.search(r"doi\s*=\s*\{10\.1038/s41598-025-10132-9\}", bib)
 
     names = re.findall(r"\\newcommand\{\\([A-Za-z]+)\}", macros)
     assert len(names) == len(set(names))

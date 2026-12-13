@@ -491,7 +491,12 @@ def run_ablation_benchmark() -> pd.DataFrame:
         for variant_id, _ in VARIANTS:
             df_tr, z_raw, meta = reconstruct_compartments_and_rates(raw_train, cad, variant_id)
             lag = int(meta["lag"])
-            warmup_end = raw_train.index[lag - 1]
+            # Stock: raw rows, parity-locked to stock dynasir 1.0.0. Other variants:
+            # the first L rows of the smoothed series, where C(t - L) is not observed.
+            if variant_id == "stock_indep_logit":
+                warmup_end = raw_train.index[lag - 1]
+            else:
+                warmup_end = df_tr.index[lag - 1]
 
             row0 = df_tr.loc[t_stop_ts]
             if not float(row0["I"]) > 0.0:

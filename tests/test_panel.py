@@ -568,9 +568,14 @@ def test_worst_origin_share_identifies_the_dominant_origin() -> None:
         }
     )
     assert pb.worst_origin_share(point_df, "x", "m") == ("2022-12-18", 70.0)
+    point_df["mae_deaths"] = [3.0, 1.0, 1.0]
+    assert pb.worst_origin_share(point_df, "x", "m", "deaths") == ("2022-12-04", 60.0)
     point_df["mae_cases"] = 0.0
     with pytest.raises(RuntimeError, match="summed case MAE"):
         pb.worst_origin_share(point_df, "x", "m")
+    point_df["mae_deaths"] = np.nan
+    with pytest.raises(RuntimeError, match="summed death MAE"):
+        pb.worst_origin_share(point_df, "x", "m", "deaths")
 
 
 def test_holm_adjust_matches_hand_computed_values() -> None:
@@ -738,11 +743,24 @@ def test_reported_panel_claims_hold_in_the_committed_results(inputs, frames) -> 
     sig = per_ds[(per_ds["family"] == "per_dataset") & (per_ds["dm_p_holm"] < 0.05)]
     assert len(sig) > 0 and (sig["mean_diff"] > 0.0).all()
 
-    # Scaled errors: below last-observed persistence in every country for cases.
-    assert all(ps.loc[(d, pb.POINT_REFERENCE), "rel_mae_cases"] < 1.0 for d in countries)
-    # Japan is the country where the death forecast is worse than persistence on MAE.
-    worse = [d for d in countries if ps.loc[(d, pb.POINT_REFERENCE), "rel_mae_deaths"] >= 1.0]
-    assert worse == ["covid_jpn"]
+    # Scaled errors: Japan is the one country where the MAE of the tuned model
+    # exceeds that of last-observed persistence, for both outcomes, and in each a
+    # single origin next to the zero-death weeks of January 2023 carries most of
+    # the summed MAE.
+    for outcome in pb.OUTCOMES:
+        worse = [d for d in countries if ps.loc[(d, pb.POINT_REFERENCE), f"rel_mae_{outcome}"] >= 1.0]
+        assert worse == ["covid_jpn"], outcome
+    jpn_worst = {
+        o: pb.worst_origin_share(inputs[1], "covid_jpn", pb.POINT_REFERENCE, o) for o in pb.OUTCOMES
+    }
+    assert jpn_worst["cases"][0] == "2023-01-22" and jpn_worst["cases"][1] > 50.0
+    assert jpn_worst["deaths"][0] == "2023-02-05" and jpn_worst["deaths"][1] > 50.0
+    # At each of these origins the point forecast exceeds the outcome by more
+    # than two orders of magnitude at some step of the horizon.
+    base_jpn = inputs[2][(inputs[2]["cadence"] == "covid_jpn") & (inputs[2]["split"] == "test")]
+    for outcome, (t_worst, _) in jpn_worst.items():
+        at = base_jpn[(base_jpn["t_stop"] == t_worst) & (base_jpn["outcome"] == outcome)]
+        assert (at["dynasir_point"] / at["y_obs"].clip(lower=1.0)).max() > 100.0, outcome
 
     # Global contrast: the tuned model is worse than last-observed persistence,
     # and one origin carries most of its absolute case error.
@@ -766,12 +784,13 @@ def test_reported_panel_claims_hold_in_the_committed_results(inputs, frames) -> 
         assert isum.loc[("covid_world", outcome, "dynasir_mc_cqr"), "coverage_95"] < 90.0
         assert isum.loc[("covid_world", outcome, "dynasir_mc"), "coverage_95"] < 60.0
 
-    # Log-scale WIS, pooled: no difference from ARIMA + CQR for cases, lower for deaths.
-    assert ip.loc[("pooled", pb.POOLED_ID, "wis_log_cases", "arima_cqr"), "dm_p_holm"] > 0.05
-    row = ip.loc[("pooled", pb.POOLED_ID, "wis_log_deaths", "arima_cqr")]
-    assert row["dm_p_holm"] < 0.05 and row["mean_diff"] > 0.0
+    # Log-scale WIS, pooled: no test separates the calibrated DynaSIR intervals
+    # from ARIMA + CQR or from conformalized last-observed persistence; for deaths
+    # the mean difference favours DynaSIR without reaching significance.
     for metric in ("wis_log_cases", "wis_log_deaths"):
-        assert ip.loc[("pooled", pb.POOLED_ID, metric, "persist_last_conformal"), "dm_p_holm"] > 0.05
+        for comp in ("arima_cqr", "persist_last_conformal"):
+            assert ip.loc[("pooled", pb.POOLED_ID, metric, comp), "dm_p_holm"] > 0.05, (metric, comp)
+    assert ip.loc[("pooled", pb.POOLED_ID, "wis_log_deaths", "arima_cqr"), "mean_diff"] > 0.0
 
     # The calibration scores of the countries shrink from validation to test in
     # most panels, which is why CQR over-covers there.

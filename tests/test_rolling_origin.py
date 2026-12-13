@@ -537,6 +537,31 @@ def test_stock_parity_and_csv_parity_at_first_origin() -> None:
                 assert np.isclose(got, float(row[col]), rtol=PARITY_REL_TOL, atol=1e-9), (mkey, col)
 
 
+@pytest.mark.parametrize("cad_id", list(CADENCE_CONFIGS))
+def test_recovery_warm_up_is_counted_on_the_smoothed_rows(cad_id: str) -> None:
+    """Stick-breaking fits no row whose lagged cumulative cases are unobserved.
+
+    Smoothing drops the first ``window`` raw rows, so the warm-up (the first
+    ``L`` rows, where ``C(t - L)`` is filled with zero) is counted on the
+    smoothed series. The data start in the middle of the epidemic, where the
+    old raw-row rule let warm-up rows with ``R = 0`` into the fit. The stock
+    comparator keeps the raw-row rule of stock dynasir 1.0.0.
+    """
+    spec, raw_df, _, test_origins = _load(cad_id)
+    lag = spec.recovery_lag
+    window = 3 if spec.freq != "D" else 7
+    start = 60 if spec.freq != "D" else 400
+    raw_tr = truncate_raw(raw_df.iloc[start:], test_origins[0])
+    df_tr, fit_df = reconstruct_stage1_custom(raw_tr, spec, "stickbreaking_log_alpha", window)
+    assert df_tr.index[0] > raw_tr.index[0]
+    assert fit_df.index.min() > df_tr.index[lag - 1]
+    lagged = df_tr["C"].shift(lag)
+    assert lagged.loc[fit_df.index].notna().all()
+
+    _, fit_stock = reconstruct_stage1_custom(raw_tr, spec, "stock_indep_logit", window)
+    assert fit_stock.index.min() == df_tr.index[df_tr.index > raw_tr.index[lag - 1]][0]
+
+
 # ---------------------------------------------------------------------------
 # Stage 2 fallback branches and the reference ARIMA
 # ---------------------------------------------------------------------------

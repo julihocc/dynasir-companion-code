@@ -384,6 +384,8 @@ def reconstruct_stage1_custom(
             },
             index=df.index,
         )
+        # Parity-locked to stock dynasir 1.0.0, which counts the recovery
+        # warm-up on the raw rows; the stock comparator keeps that rule.
         warmup_end = raw_train_df.index[lag - 1]
         fit_df = z_raw.ffill().fillna(0.0).loc[z_raw.index > warmup_end].iloc[:-1]
     else:
@@ -413,7 +415,11 @@ def reconstruct_stage1_custom(
             },
             index=df.index,
         )
-        warmup_end = raw_train_df.index[lag - 1]
+        # The recovery warm-up is the first L rows of the smoothed series, where
+        # C(t - L) is not observed (shift fills it with 0, so R = 0). Smoothing
+        # drops the first `window` raw rows, so count the warm-up on df, not on
+        # the raw rows (same rule as dynasir.models.constrained).
+        warmup_end = df.index[lag - 1]
         fit_df = z_raw.loc[z_raw.index > warmup_end].iloc[:-1].ffill(limit=lag).dropna()
 
     return df, fit_df

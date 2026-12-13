@@ -1235,14 +1235,18 @@ def _bold(text: str, flag: bool) -> str:
     return f"\\textbf{{{text}}}" if flag else text
 
 
-def worst_origin_share(point_df: pd.DataFrame, dataset_id: str, model_key: str) -> tuple[str, float]:
-    """Origin with the largest case MAE of a model and its share of the summed MAE (%)."""
+def worst_origin_share(
+    point_df: pd.DataFrame, dataset_id: str, model_key: str, outcome: str = "cases"
+) -> tuple[str, float]:
+    """Origin with the largest MAE of a model for one outcome and its share of the summed MAE (%)."""
     sub = point_df[(point_df["dataset"] == dataset_id) & (point_df["model_key"] == model_key)]
-    total = float(sub["mae_cases"].sum())
+    col = f"mae_{outcome}"
+    total = float(sub[col].sum())
     if not (math.isfinite(total) and total > 0.0):
-        raise RuntimeError(f"{dataset_id}/{model_key}: summed case MAE is {total}")
-    idx = sub["mae_cases"].idxmax()
-    return str(sub.loc[idx, "t_stop"]), float(sub.loc[idx, "mae_cases"] / total * 100.0)
+        word = "case" if outcome == "cases" else "death"
+        raise RuntimeError(f"{dataset_id}/{model_key}: summed {word} MAE is {total}")
+    idx = sub[col].idxmax()
+    return str(sub.loc[idx, "t_stop"]), float(sub.loc[idx, col] / total * 100.0)
 
 
 def render_panel_latex(
@@ -1324,6 +1328,11 @@ def render_panel_latex(
                     f"{float(prow[f'median_smape_{outcome}']):.1f}",
                 )
                 macro(f"Panel{ds.tag}{mtag}RelMae{otag}", f"{float(prow[f'rel_mae_{outcome}']):.2f}")
+        # Origin that carries the largest share of the tuned model's summed MAE, per outcome
+        for outcome, otag in ds_tags.items():
+            t_worst, share = worst_origin_share(point_df, ds.dataset_id, POINT_REFERENCE, outcome)
+            macro(f"Panel{ds.tag}Worst{otag}Origin", _fmt_date(t_worst))
+            macro(f"Panel{ds.tag}Worst{otag}Share", f"{share:.1f}")
         for outcome, otag in ds_tags.items():
             for mkey, mtag in prb.METHOD_TAGS.items():
                 irow = i_idx.loc[(ds.dataset_id, outcome, mkey)]

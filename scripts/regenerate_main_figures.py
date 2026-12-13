@@ -313,7 +313,7 @@ def fig_forecast(
         ("inc_deaths", "obs_inc_deaths", "dynasir_central_inc_deaths", 1.0,
          "(b) New deaths", "Per day"),
         ("active_I", "obs_active_I", "dynasir_central_active_I", 1e3,
-         r"(c) Active infections $\hat{I}(t)$", "Thousands"),
+         "(c) Active infections", r"$\hat{I}(t)$, thousands"),
     ]
     color = OI["blue"]
 
@@ -343,7 +343,9 @@ def fig_forecast(
         Patch(facecolor=color, alpha=0.34, label="25th to 75th percentile"),
     ]
     fig.legend(handles=handles, loc="lower center", ncol=2, bbox_to_anchor=(0.5, 0.0), columnspacing=2.0)
-    fig.tight_layout(rect=(0, 0.2, 1, 1), w_pad=0.8)
+    # The left-aligned panel titles reach past the axes; the wider outer padding
+    # keeps the tight bounding box inside TEXT_WIDTH_IN.
+    fig.tight_layout(rect=(0, 0.2, 1, 1), w_pad=0.8, pad=1.5)
     save_figure(fig, FIGURES_DIR / "forecasting_analysis_visualization.png")
     print("  saved forecasting_analysis_visualization.png/.pdf")
 

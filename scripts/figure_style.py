@@ -3,9 +3,11 @@
 Reviewer 2 found Figures 2 and 4 hard to read. The cause was size, not
 content: the figures were drawn 14 to 24 inches wide with 9 to 13 point text
 and then scaled down to the text width, so the printed text was 3 to 5 points.
-Every manuscript figure is now drawn at the width it is printed at
-(``TEXT_WIDTH_IN``, the text width of the A4 page with 1-inch margins), so the
-point sizes below are the printed sizes.
+The figures that use this module (Figures 1 to 4 and 6) are now drawn at the
+width they are printed at (``TEXT_WIDTH_IN``, the text width of the
+manuscript's elsarticle layout), so the point sizes below are the printed
+sizes. Figure 5 (``panel_benchmark.py``) does not use it yet and is still
+scaled down to the text width.
 
 Colours come from the Okabe-Ito palette, which stays distinguishable under the
 common forms of colour-vision deficiency; lines that must be told apart also
@@ -29,8 +31,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 # fontTools reports every font subset at INFO level when a PDF is written.
 logging.getLogger("fontTools").setLevel(logging.WARNING)
 
-# A4 paper (8.27 in) minus two 1-inch margins (paper/styles/dynasir.sty).
-TEXT_WIDTH_IN = 6.27
+# Text width of the manuscript: elsarticle's preprint layout at 12pt
+# (paper/article.tex) sets \textwidth to 390 TeX points, 72.27 to the inch,
+# about 5.40 in. Until the move to elsarticle the width was 6.27 in (A4 minus
+# two 1-inch margins).
+TEXT_WIDTH_IN = 390 / 72.27
 PNG_DPI = 600
 
 # Okabe-Ito palette.

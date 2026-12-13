@@ -488,7 +488,7 @@ def make_figure(res: dict, stats: dict, out_path: Path = FIG_PATH) -> None:
     apply_style()
     daily = res["daily"]
     dates = daily.index
-    fig, axes = plt.subplots(3, 1, figsize=(TEXT_WIDTH_IN, 6.4), sharex=True,
+    fig, axes = plt.subplots(3, 1, figsize=(TEXT_WIDTH_IN, 5.7), sharex=True,
                              gridspec_kw={"height_ratios": [1.15, 1.0, 0.85]})
 
     rates = daily[[f"alpha_{e}" for e in ENTITIES]].copy()

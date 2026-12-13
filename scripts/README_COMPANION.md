@@ -190,7 +190,7 @@ A full run takes about five minutes on four cores. Random streams are seeded per
 
 **What it does**:
 - Draws the compartments (Figure 1), the recovered rates (Figure 2), the transmission-rate drift (Figure 3), and the single-origin forecast with its VAR Monte Carlo bands (Figure 4) from the submitted global series and the committed benchmark outputs
-- `figure_style.py` holds the shared style: figures drawn at the printed text width (6.27 in, A4 with 1 in margins), 7 to 8.5 pt fonts, the Okabe-Ito colourblind-safe palette, and exports to PDF (embedded TrueType fonts, no timestamps) and to PNG at 600 DPI
+- `figure_style.py` holds the shared style: figures drawn at the printed text width (390 pt, about 5.40 in, the text width of the manuscript's elsarticle layout at 12 pt; 6.27 in before the move to elsarticle), 7 to 8.5 pt fonts, the Okabe-Ito colourblind-safe palette, and exports to PDF (embedded TrueType fonts, no timestamps) and to PNG at 600 DPI
 - Figure 2 shows daily estimates with 14-day trailing means and shades the onset weeks; Figure 3 marks the end of the training window and the changes in the set of reporting countries (May 2023 stop, Brazil's return), taken from `aggregation_bias.py`; Figure 4 labels its percentile bands as uncalibrated
 
 **Usage**:

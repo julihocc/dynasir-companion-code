@@ -291,6 +291,7 @@ def test_main_figures_have_vector_and_600_dpi_exports(stem) -> None:
         width_in = im.size[0] / dpi[0]
     assert abs(dpi[0] - fs.PNG_DPI) < 1 and abs(dpi[1] - fs.PNG_DPI) < 1
     # Drawn at the printed text width, so fonts keep their nominal size when included unscaled.
-    assert 5.5 < width_in <= fs.TEXT_WIDTH_IN + 0.05
+    # No wider than the text (one pixel of rounding), so the figure never overflows.
+    assert 0.85 * fs.TEXT_WIDTH_IN < width_in <= fs.TEXT_WIDTH_IN + 1 / fs.PNG_DPI
     article = (PAPER_DIR / "article.tex").read_text(encoding="utf-8")
     assert f"\\includegraphics{{figures/{stem}.pdf}}" in article

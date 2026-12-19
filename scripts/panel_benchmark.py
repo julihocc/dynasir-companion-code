@@ -124,6 +124,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import figure_style as fs  # noqa: E402
 import probabilistic_rolling_benchmark as prb  # noqa: E402
 import rolling_origin_benchmark as rob  # noqa: E402
 from benchmark_static_vs_dynamic import (  # noqa: E402
@@ -1010,22 +1011,22 @@ def compute_interval_paired(per_origin_df: pd.DataFrame) -> pd.DataFrame:
 
 # (model key, colour, marker, label) for the point-accuracy panels.
 FIG_POINT_MODELS: list[tuple[str, str, str, str]] = [
-    ("dynasir_stick_tuned", "#1D4ED8", "o", "DynaSIR (val-tuned)"),
-    ("dynasir_const_last", "#7C3AED", "s", "Constant-rate DynaSIR (last rates)"),
-    ("arima", "#B45309", "D", "ARIMA (log, d = 1)"),
-    ("persist_last", "#DB2777", "^", "Persistence (last observed)"),
-    ("persist_mean", "#64748B", "v", "Persistence (trailing mean)"),
+    ("dynasir_stick_tuned", fs.OI["blue"], "o", "DynaSIR (val-tuned)"),
+    ("dynasir_const_last", fs.OI["purple"], "s", "Const. rate (last)"),
+    ("arima", fs.OI["orange"], "D", "ARIMA (log, d=1)"),
+    ("persist_last", fs.OI["vermillion"], "^", "Pers. (last)"),
+    ("persist_mean", fs.OI["grey"], "v", "Pers. (mean)"),
 ]
 # (method key, colour, marker, label) for the interval panels.
 FIG_COVERAGE_METHODS: list[tuple[str, str, str, str]] = [
-    ("dynasir_mc", "#1D4ED8", "o", "DynaSIR VAR-MC (uncalibrated)"),
-    ("dynasir_mc_cqr", "#0F766E", "s", "DynaSIR VAR-MC + CQR"),
-    ("arima_cqr", "#B45309", "D", "ARIMA native + CQR"),
+    ("dynasir_mc", fs.OI["blue"], "o", "DynaSIR VAR-MC (uncal.)"),
+    ("dynasir_mc_cqr", fs.OI["green"], "s", "DynaSIR VAR-MC + CQR"),
+    ("arima_cqr", fs.OI["orange"], "D", "ARIMA + CQR"),
 ]
 FIG_WIS_METHODS: list[tuple[str, str, str, str]] = [
-    ("dynasir_mc_cqr", "#0F766E", "s", "DynaSIR VAR-MC + CQR"),
-    ("arima_cqr", "#B45309", "D", "ARIMA native + CQR"),
-    ("persist_last_conformal", "#DB2777", "^", "Persistence (last observed) + conformal"),
+    ("dynasir_mc_cqr", fs.OI["green"], "s", "DynaSIR VAR-MC + CQR"),
+    ("arima_cqr", fs.OI["orange"], "D", "ARIMA + CQR"),
+    ("persist_last_conformal", fs.OI["vermillion"], "^", "Pers. (last) + conf."),
 ]
 
 
@@ -1033,57 +1034,41 @@ def _fig_tick_label(ds: PanelDataset) -> str:
     if ds.group == "contrast":
         return "World"
     if ds.group == "pathogen":
-        return f"Flu ({ds.iso_code})"
+        return f"Flu\n({ds.iso_code})"
     return ds.iso_code
 
 
 def plot_panel_evaluation(
     point_summary_df: pd.DataFrame, interval_summary_df: pd.DataFrame, out_path: Path = FIG_PATH
 ) -> None:
-    """Render the 2x2 cross-dataset figure.
-
-    Top row: mean sMAPE of new cases and new deaths per dataset and model.
-    Bottom row: empirical coverage of the nominal 95% interval and mean
-    log-scale weighted interval score per dataset; filled markers are new
-    cases, open markers new deaths. Dashed vertical lines separate the
-    countries, the global contrast, and the second pathogen. A dataset without
-    deaths has no marker in the death panel and no open markers.
-    """
-    import matplotlib
-
-    matplotlib.use("Agg")
+    """Render the 2x2 cross-dataset figure at the printed manuscript width."""
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
 
+    fs.apply_style()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     datasets = list(PANEL_DATASETS.values())
     xpos = np.arange(len(datasets), dtype=float)
     p_idx = point_summary_df.set_index(["dataset", "model_key"])
     i_idx = interval_summary_df.set_index(["dataset", "outcome", "method"])
 
-    fig, axes = plt.subplots(2, 2, figsize=(15.0, 10.5))
-    fig.suptitle(
-        "Cross-Dataset Validation on Held-Out Rolling Origins (Weekly Incident Outcomes)",
-        fontsize=14,
-        fontweight="bold",
-        y=0.995,
-    )
-
+    fig, axes = plt.subplots(2, 2, figsize=(fs.TEXT_WIDTH_IN, 4.85))
     boundaries = [i for i in range(1, len(datasets)) if datasets[i].group != datasets[i - 1].group]
     has = {(ds.dataset_id, o): o in ds.outcomes for ds in datasets for o in OUTCOMES}
+    ticks = [_fig_tick_label(ds) for ds in datasets]
 
     def _finish(ax, title: str, ylabel: str) -> None:
         ax.set_xticks(xpos)
-        ax.set_xticklabels([_fig_tick_label(ds) for ds in datasets], fontsize=10)
+        ax.set_xticklabels(ticks, fontsize=6.5)
         for b_idx in boundaries:
-            ax.axvline(b_idx - 0.5, color="#94A3B8", linestyle="--", linewidth=1.0)
-        ax.set_xlim(-0.6, len(datasets) - 0.4)
-        ax.set_ylabel(ylabel, fontsize=10.5)
-        ax.set_title(title, fontsize=11, fontweight="bold")
-        ax.grid(True, axis="y", alpha=0.3)
+            ax.axvline(b_idx - 0.5, color=fs.OI["grey"], linestyle="--", linewidth=0.6, alpha=0.7)
+        ax.set_xlim(-0.55, len(datasets) - 0.45)
+        ax.set_ylabel(ylabel, fontsize=7.5)
+        ax.set_title(title, fontsize=8.0, fontweight="bold")
+        ax.grid(True, axis="y", alpha=0.35)
 
     for ax, outcome, letter in ((axes[0, 0], "cases", "a"), (axes[0, 1], "deaths", "b")):
-        offsets = np.linspace(-0.28, 0.28, len(FIG_POINT_MODELS))
+        offsets = np.linspace(-0.27, 0.27, len(FIG_POINT_MODELS))
         shown = [ds for ds in datasets if has[(ds.dataset_id, outcome)]]
         x_shown = np.array([xpos[datasets.index(ds)] for ds in shown], dtype=float)
         for off, (mkey, col, mk, _) in zip(offsets, FIG_POINT_MODELS):
@@ -1102,78 +1087,118 @@ def plot_panel_evaluation(
                 yerr=[np.subtract(vals, lo), np.subtract(hi, vals)],
                 fmt=mk,
                 color=col,
-                markersize=6,
-                elinewidth=1.0,
-                capsize=2,
+                markersize=3.2,
+                elinewidth=0.7,
+                capsize=1.3,
                 linestyle="none",
             )
         ax.set_ylim(0, None)
         for ds in datasets:
             if not has[(ds.dataset_id, outcome)]:
-                ax.text(xpos[datasets.index(ds)], 0.04, "not\nrecorded", transform=ax.get_xaxis_transform(),
-                        ha="center", va="bottom", fontsize=8.5, color="#64748B")
-        _finish(
-            ax,
-            f"({letter}) New {outcome}: mean sMAPE with block-bootstrap 95% interval",
-            "Mean sMAPE over held-out origins (%)",
-        )
+                ax.text(
+                    xpos[datasets.index(ds)],
+                    0.04,
+                    "n/a",
+                    transform=ax.get_xaxis_transform(),
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.5,
+                    color=fs.OI["grey"],
+                )
+        _finish(ax, f"({letter}) New {outcome}", "Mean sMAPE (%)")
 
     ax = axes[1, 0]
-    ax.axhline(95.0, color="#64748B", linestyle=":", linewidth=1.2)
-    offsets = np.linspace(-0.26, 0.26, len(FIG_COVERAGE_METHODS))
+    ax.axhline(95.0, color=fs.OI["grey"], linestyle=":", linewidth=0.8)
+    offsets = np.linspace(-0.24, 0.24, len(FIG_COVERAGE_METHODS))
     for off, (mkey, col, mk, _) in zip(offsets, FIG_COVERAGE_METHODS):
         for outcome, face, shift in (("cases", col, -0.05), ("deaths", "white", 0.05)):
             vals = [
                 float(i_idx.loc[(ds.dataset_id, outcome, mkey), "coverage_95"])
-                if has[(ds.dataset_id, outcome)] else math.nan
+                if has[(ds.dataset_id, outcome)]
+                else math.nan
                 for ds in datasets
             ]
-            ax.plot(xpos + off + shift, vals, linestyle="none", marker=mk, markersize=7,
-                    markerfacecolor=face, markeredgecolor=col, markeredgewidth=1.5)
-    ax.set_ylim(40, 102)
-    _finish(ax, "(c) Empirical coverage of the nominal 95% interval", "Empirical coverage (%)")
+            ax.plot(
+                xpos + off + shift,
+                vals,
+                linestyle="none",
+                marker=mk,
+                markersize=3.6,
+                markerfacecolor=face,
+                markeredgecolor=col,
+                markeredgewidth=0.9,
+            )
+    ax.set_ylim(40, 103)
+    _finish(ax, "(c) 95% interval coverage", "Empirical coverage (%)")
 
     ax = axes[1, 1]
-    offsets = np.linspace(-0.26, 0.26, len(FIG_WIS_METHODS))
+    offsets = np.linspace(-0.24, 0.24, len(FIG_WIS_METHODS))
     for off, (mkey, col, mk, _) in zip(offsets, FIG_WIS_METHODS):
         for outcome, face, shift in (("cases", col, -0.05), ("deaths", "white", 0.05)):
             vals = [
                 float(i_idx.loc[(ds.dataset_id, outcome, mkey), "mean_wis_log"])
-                if has[(ds.dataset_id, outcome)] else math.nan
+                if has[(ds.dataset_id, outcome)]
+                else math.nan
                 for ds in datasets
             ]
-            ax.plot(xpos + off + shift, vals, linestyle="none", marker=mk, markersize=7,
-                    markerfacecolor=face, markeredgecolor=col, markeredgewidth=1.5)
+            ax.plot(
+                xpos + off + shift,
+                vals,
+                linestyle="none",
+                marker=mk,
+                markersize=3.6,
+                markerfacecolor=face,
+                markeredgecolor=col,
+                markeredgewidth=0.9,
+            )
     ax.set_ylim(0, None)
-    _finish(
-        ax,
-        "(d) Weighted interval score on the log(1 + y) scale (lower is better)",
-        "Mean weighted interval score",
-    )
+    _finish(ax, "(d) Log-scale WIS (lower better)", "Mean WIS")
 
     top_handles = [
-        Line2D([0], [0], color=col, marker=mk, linestyle="none", markersize=7, label=lbl)
+        Line2D([0], [0], color=col, marker=mk, linestyle="none", markersize=3.8, label=lbl)
         for _, col, mk, lbl in FIG_POINT_MODELS
     ]
-    fig.legend(handles=top_handles, loc="upper center", ncol=5, fontsize=9.2, frameon=False,
-               bbox_to_anchor=(0.5, 0.965))
+    fig.legend(
+        handles=top_handles,
+        loc="upper center",
+        ncol=3,
+        fontsize=6.5,
+        frameon=False,
+        columnspacing=1.0,
+        handletextpad=0.35,
+        bbox_to_anchor=(0.5, 1.01),
+    )
     seen: dict[str, Line2D] = {}
     for mkey, col, mk, lbl in FIG_COVERAGE_METHODS + FIG_WIS_METHODS:
         seen.setdefault(
-            mkey, Line2D([0], [0], color=col, marker=mk, linestyle="none", markersize=7, label=lbl)
+            mkey, Line2D([0], [0], color=col, marker=mk, linestyle="none", markersize=3.8, label=lbl)
         )
     bottom_handles = list(seen.values()) + [
-        Line2D([0], [0], color="#0F172A", marker="o", linestyle="none", markersize=7,
-               label="New cases (filled)"),
-        Line2D([0], [0], color="#0F172A", marker="o", linestyle="none", markersize=7,
-               markerfacecolor="white", label="New deaths (open)"),
-        Line2D([0], [0], color="#64748B", linestyle=":", linewidth=1.2, label="Nominal level"),
+        Line2D([0], [0], color=fs.OI["black"], marker="o", linestyle="none", markersize=3.8, label="Cases (filled)"),
+        Line2D(
+            [0],
+            [0],
+            color=fs.OI["black"],
+            marker="o",
+            linestyle="none",
+            markersize=3.8,
+            markerfacecolor="white",
+            label="Deaths (open)",
+        ),
+        Line2D([0], [0], color=fs.OI["grey"], linestyle=":", linewidth=0.9, label="95% nominal"),
     ]
-    fig.legend(handles=bottom_handles, loc="lower center", ncol=4, fontsize=9.2, frameon=False,
-               bbox_to_anchor=(0.5, 0.0))
-    plt.tight_layout(rect=[0, 0.055, 1, 0.945], h_pad=2.4)
-    plt.savefig(out_path, dpi=300, bbox_inches="tight", metadata={"Software": None})
-    plt.close(fig)
+    fig.legend(
+        handles=bottom_handles,
+        loc="lower center",
+        ncol=3,
+        fontsize=6.5,
+        frameon=False,
+        columnspacing=1.0,
+        handletextpad=0.35,
+        bbox_to_anchor=(0.5, -0.02),
+    )
+    fig.tight_layout(rect=[0.0, 0.09, 1.0, 0.91], h_pad=1.0, w_pad=0.9)
+    fs.save_figure(fig, out_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1890,10 +1915,10 @@ def _write_derived_outputs(
         writer(tmp)
         staged.append((tmp, path))
 
-    stage(
-        FIG_PATH,
-        lambda t: plot_panel_evaluation(frames["point_summary"], frames["interval_summary"], t),
-    )
+    tmp_fig = FIG_PATH.with_name(FIG_PATH.stem + ".tmp" + FIG_PATH.suffix)
+    plot_panel_evaluation(frames["point_summary"], frames["interval_summary"], tmp_fig)
+    staged.append((tmp_fig, FIG_PATH))
+    staged.append((tmp_fig.with_suffix(".pdf"), FIG_PATH.with_suffix(".pdf")))
     for key, path in DERIVED_CSV_PATHS.items():
         stage(path, lambda t, k=key: frames[k].to_csv(t, index=False))
     stage(LATEX_PATH, lambda t: t.write_text(latex_tex, encoding="utf-8"))

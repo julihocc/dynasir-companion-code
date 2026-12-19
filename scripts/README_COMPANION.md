@@ -36,38 +36,15 @@ python benchmark_static_vs_dynamic.py
 - `paper/companion_figures/benchmark/benchmark_summary_ranked.csv`: ranked summary by case/death MAPE
 - `paper/benchmark_comparison.csv`: backward-compatible Static vs. Dynamic comparison table
 
-**Expected Output** (example):
+**Expected Output** (12-step incident benchmark summary, February 8--19, 2025):
 ```
-BENCHMARK: Multi-Baseline Comparison for Dynamic SIRD
+BENCHMARK: Multi-Baseline Comparison for Dynamic SIRD (2,319 smoothed days)
 ======================================================================
-
-[1/4] Loading COVID-19 data from Our World in Data...
-Data shape: (2000, 8)
-Date range: 2020-01-21 to 2025-12-31
-
-[2/4] Preparing data (computing SIRD compartments)...
-Available data points: 1850
-
-[3/4] Fitting Static SIRD model (baseline)...
-✓ Static SIRD fitted successfully
-  - Test set size: 370 days
-
-[4/4] Fitting Dynamic SIRD model (dynasir with VAR forecasting)...
-✓ Dynamic SIRD fitted successfully
-  - Test set size: 370 days
-
-RANKING BY CASE MAPE (lower is better):
-                 model  mape_cases  mape_deaths    mae_cases   mae_deaths
-Dynamic SIRD (dynasir)      0.00xx       0.00xx 2.5e+04      3.2e+02
-     Naive Persistence      0.00xx       0.00xx 5.0e+04      6.8e+02
-       ARIMA Incidence      0.01xx       0.00xx 1.4e+05      4.6e+02
-          Linear Trend      2x.xx        2x.xx  1.9e+08      1.8e+06
-           Static SIRD     99.99xx      99.99xx 7.7e+08      7.0e+06
-
-Dynamic vs Static improvement (% reduction in error):
-  - MAE (Cases): 99.99%
-  - RMSE (Cases): 99.99%
-  - MAPE (Cases) %: 99.99%
+- Central forecast (point|point|point, VAR lag p=3) vs. 27-scenario ensemble mean,
+  ARIMA(p,1,q) on log incidence, 7-day trailing-mean persistence, last-observed
+  persistence, 7-day seasonal naive, cumulative persistence, Static SIRD,
+  legacy ARMA on levels, and Linear Trend.
+- Outputs written to paper/companion_figures/benchmark/ and paper/generated/benchmark_metrics.tex.
 ```
 
 ### 2. `companion_analysis.py`
@@ -90,11 +67,11 @@ python companion_analysis.py
 
 **Output**:
 - Directory: `paper/companion_figures/`
-- Four high-resolution PNG files (300 DPI, suitable for publication)
-  - `01_parameter_trajectories.png`
-  - `02_R0_evolution.png`
-  - `03_compartments.png`
-  - `04_parameter_drift.png`
+- Four supplementary figures using `figure_style` at `TEXT_WIDTH_IN` (600 DPI PNG + vector PDF):
+  - `01_parameter_trajectories.png` / `.pdf`
+  - `02_R0_evolution.png` / `.pdf`
+  - `03_compartments.png` / `.pdf`
+  - `04_parameter_drift.png` / `.pdf`
 
 ### 3. `sensitivity_diagnostics.py` (Exploratory Single-Origin Diagnostic)
 
@@ -190,7 +167,7 @@ A full run takes about five minutes on four cores. Random streams are seeded per
 
 **What it does**:
 - Draws the compartments (Figure 1), the recovered rates (Figure 2), the transmission-rate drift (Figure 3), and the single-origin forecast with its VAR Monte Carlo bands (Figure 4) from the submitted global series and the committed benchmark outputs
-- `figure_style.py` holds the shared style: figures drawn at the printed text width (390 pt, about 5.40 in, the text width of the manuscript's elsarticle layout at 12 pt; 6.27 in before the move to elsarticle), 7 to 8.5 pt fonts, the Okabe-Ito colourblind-safe palette, and exports to PDF (embedded TrueType fonts, no timestamps) and to PNG at 600 DPI
+- `figure_style.py` holds the shared style used by all six main figures and the supplementary companion figures: drawn at the printed text width (390 pt, about 5.40 in, the text width of the manuscript's elsarticle layout at 12 pt; 6.27 in before the move to elsarticle), 7 to 8.5 pt fonts, the Okabe-Ito colourblind-safe palette, and exports to PDF (embedded TrueType fonts, no timestamps) and to PNG at 600 DPI
 - Figure 2 shows daily estimates with 14-day trailing means and shades the onset weeks; Figure 3 marks the end of the training window and the changes in the set of reporting countries (May 2023 stop, Brazil's return), taken from `aggregation_bias.py`; Figure 4 labels its percentile bands as uncalibrated
 
 **Usage**:
@@ -200,7 +177,24 @@ python regenerate_main_figures.py
 
 **Output** (`paper/figures/`): `sird_compartments_visualization`, `time_dependent_rates_visualization`, `parameter_drift_visualization`, and `forecasting_analysis_visualization`, each as `.pdf` (included by `article.tex`) and `.png`.
 
-### 7. `aggregation_bias.py`
+### 7. `panel_benchmark.py`
+
+**Purpose**: Cross-dataset evaluation across six COVID-19 countries (Brazil, India, Japan, Mexico, United Kingdom, United States), the global aggregate contrast, and a second pathogen (United States weekly laboratory-confirmed influenza from WHO FluNet) under one weekly rolling-origin protocol (Issue `#13`; `R2.7`, Editor concern 5).
+
+**What it does**:
+- Evaluates 32 weekly held-out origins per COVID-19 dataset (`H = 4` weeks) and 49 held-out origins in the 2018--19 United States influenza season (`w`, lag bound selected per dataset on validation origins)
+- Runs point accuracy, constant-rate ablation, VAR Monte Carlo predictive intervals (`M = 1000`), rolling CQR calibration, and Holm-adjusted HLN-DM paired tests (pooled across the six countries and per dataset)
+- Draws Figure 5 (`panel_evaluation.pdf` and 600 DPI `panel_evaluation.png`) using `figure_style` at `TEXT_WIDTH_IN`
+
+**Usage**:
+```bash
+python panel_benchmark.py --stage all      # full benchmark run
+python panel_benchmark.py --stage render   # rebuild tables, macros, and Figure 5 from committed CSVs
+```
+
+**Output** (`paper/companion_figures/panel/`): `panel_datasets.csv`, `panel_point_per_origin.csv`, `panel_point_summary.csv`, `panel_point_paired_tests.csv`, `panel_interval_per_origin.csv`, `panel_interval_summary.csv`, `panel_interval_paired_tests.csv`, `panel_score_shift.csv`, `panel_fit_diagnostics.csv`, `panel_evaluation.pdf` / `.png` (Figure 5), and `paper/generated/panel_metrics.tex`.
+
+### 8. `aggregation_bias.py`
 
 **Purpose**: Country mix behind the global transmission rate of Figure 3 (Issue `#14`; `R3.6`, comparison with Rancati et al., 2025).
 
@@ -241,21 +235,11 @@ The scripts themselves run with `dynasir` 1.0.0; `tests/test_library_parity.py` 
 
 ## Integration with Paper
 
-These scripts are designed to be run independently and produce results that can be cited in the paper:
+Every table, figure, and headline number in the manuscript and Supplementary Information is generated from the frozen datasets by these scripts:
 
-### In the Results Section:
-
-> "To validate robustness against simpler alternatives, we benchmarked dynasir's dynamic SIRD against static SIRD, naive persistence, ARIMA incidence, and linear-trend baselines under a unified 12-step held-out protocol. The dynamic model achieved the lowest error across both cases and deaths; naive persistence was the strongest case baseline and ARIMA incidence was the strongest death baseline."
-
-### Figure Captions:
-
-Figure 5 caption:
-> "Time-varying epidemiological parameters extracted from COVID-19 surveillance data. Panel A shows the infection rate α(t), which exhibits significant temporal variation reflecting changes in transmission efficiency due to behavioral adaptation and non-pharmaceutical interventions. Panel B displays the recovery rate β(t), and Panel C the mortality rate γ(t). The shaded green region indicates the training period; the dynamic forecasting model predicts parameter evolution in the test period (beyond the vertical red line)."
-
-### Table References:
-
-Table 2 caption:
-> "Comparison of forecasting accuracy across dynamic SIRD, static SIRD, naive persistence, ARIMA incidence, and linear-trend baselines under the same 12-step held-out protocol."
+- **Main tables**: Table 1 (`benchmark_static_vs_dynamic.py` + `export_benchmark_latex.py`), Table 2 (`rolling_origin_benchmark.py`), Table 3 (`probabilistic_rolling_benchmark.py`), Tables 4 and 5 (`panel_benchmark.py`).
+- **Main figures**: Figures 1 to 4 (`regenerate_main_figures.py`), Figure 5 (`panel_benchmark.py`), Figure 6 (`aggregation_bias.py`). All six are drawn at `TEXT_WIDTH_IN` (390 pt) using `figure_style.py` and included as vector PDFs.
+- **Supplementary Information**: Supplementary Tables S1--S23 and Supplementary Figures S1--S10 are wired to `paper/generated/*.tex` and `paper/companion_figures/`.
 
 ## Reproducibility
 

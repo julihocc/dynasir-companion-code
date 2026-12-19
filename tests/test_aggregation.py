@@ -314,3 +314,30 @@ def test_main_figures_have_vector_and_600_dpi_exports(stem) -> None:
     assert_drawn_at_text_width(png, pdf)
     article = (PAPER_DIR / "article.tex").read_text(encoding="utf-8")
     assert f"\\includegraphics{{figures/{stem}.pdf}}" in article
+
+
+def test_manuscript_cites_figures_in_ascending_order() -> None:
+    """First mentions of main figures in article.tex appear in ascending numerical order."""
+    article = (PAPER_DIR / "article.tex").read_text(encoding="utf-8")
+    labels = re.findall(r"\\label\{(fig:[^}]+)\}", article)
+    assert labels == [
+        "fig:sird_compartments",
+        "fig:rates_timeseries",
+        "fig:parameter_drift",
+        "fig:forecasting_analysis",
+        "fig:panel",
+        "fig:aggregation",
+    ]
+    first_pos: dict[str, int] = {}
+    for m in re.finditer(r"\\ref\{(fig:[^}]+)\}", article):
+        first_pos.setdefault(m.group(1), m.start())
+    # Expand range references like Figures~\ref{fig:a}--\ref{fig:c} using minimum position.
+    range_pat = re.compile(r"\\ref\{(fig:[^}]+)\}--\\ref\{(fig:[^}]+)\}")
+    for m in range_pat.finditer(article):
+        start_idx, end_idx = labels.index(m.group(1)), labels.index(m.group(2))
+        for lbl in labels[start_idx : end_idx + 1]:
+            if lbl not in first_pos or m.start() < first_pos[lbl]:
+                first_pos[lbl] = m.start()
+    assert set(first_pos) == set(labels)
+    ordered = [lbl for lbl, _ in sorted(first_pos.items(), key=lambda item: item[1])]
+    assert ordered == labels, f"Out-of-order figure citations: {ordered}"

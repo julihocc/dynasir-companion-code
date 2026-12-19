@@ -928,9 +928,31 @@ def test_manuscript_and_supplement_are_wired_to_the_panel_macros() -> None:
         r"\label{tab:panel_point}",
         r"\label{tab:panel_interval}",
         r"\label{fig:panel}",
-        "companion_figures/panel/panel_evaluation.png",
+        "companion_figures/panel/panel_evaluation.pdf",
     ):
         assert needle in article_tex, needle
+
+    # Figure 5 is drawn at the printed text width (600 DPI PNG + vector PDF).
+    import figure_style as fs
+    from PIL import Image
+
+    png_path = pb.FIG_PATH
+    pdf_path = pb.FIG_PATH.with_suffix(".pdf")
+    assert png_path.is_file() and pdf_path.is_file()
+    lower, upper = 0.85 * fs.TEXT_WIDTH_IN, fs.TEXT_WIDTH_IN
+    with Image.open(png_path) as im:
+        dpi = im.info["dpi"]
+        png_width_in = im.size[0] / dpi[0]
+        assert abs(dpi[0] - fs.PNG_DPI) < 1 and abs(dpi[1] - fs.PNG_DPI) < 1
+        assert lower < png_width_in <= upper + 1 / fs.PNG_DPI, png_width_in
+    boxes = re.findall(
+        rb"/MediaBox\s*\[\s*([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s*\]",
+        pdf_path.read_bytes(),
+    )
+    assert boxes, f"no MediaBox in {pdf_path.name}"
+    x0, _, x1, _ = boxes[-1]
+    pdf_width_in = (float(x1) - float(x0)) / 72
+    assert lower < pdf_width_in <= upper + 1e-6, pdf_width_in
     for needle in (
         r"\PanelDatasetTableRows",
         r"\PanelPointFullTableRows",

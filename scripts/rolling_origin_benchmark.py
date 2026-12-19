@@ -2245,21 +2245,10 @@ def render_rolling_origin_latex(
         spec = CADENCE_CONFIGS[cad_id]
         t_sub = summary_df[(summary_df["cadence"] == cad_id) & (summary_df["target_type"] == ttype)]
         n_test = int(t_sub["n_origins"].iloc[0])
-        unit = "days" if spec.horizon_unit == "d" else "weeks"
-        name = (
-            "Verified Pre-PHEIC Daily"
-            if cad_id == "daily_verified"
-            else r"Native \texttt{W-SUN} Weekly"
-        )
-        target = (
-            f"causal $w_{{\\text{{ref}}}}={spec.w_ref}$ smoothed target"
-            if ttype == "smooth"
-            else "raw OWID target"
-        )
-        return (
-            f"{name} ($K={n_test}$ origins, {t_sub['first_origin'].iloc[0]} to "
-            f"{t_sub['last_origin'].iloc[0]}; $h = 1\\text{{--}}{spec.horizon}$ {unit}; {target})"
-        )
+        unit = "d" if spec.horizon_unit == "d" else "wk"
+        name = "Verified daily" if cad_id == "daily_verified" else "Native weekly"
+        target = "smoothed" if ttype == "smooth" else "raw OWID"
+        return f"{name} ($K={n_test}$, $h=1\\text{{--}}{spec.horizon}$ {unit}, {target})"
 
     main_models = [
         "dynasir_stick_tuned",

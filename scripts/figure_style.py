@@ -3,11 +3,10 @@
 Reviewer 2 found Figures 2 and 4 hard to read. The cause was size, not
 content: the figures were drawn 14 to 24 inches wide with 9 to 13 point text
 and then scaled down to the text width, so the printed text was 3 to 5 points.
-The figures that use this module (Figures 1 to 4 and 6) are now drawn at the
+The figures that use this module (Figures 1 to 6) are now drawn at the
 width they are printed at (``TEXT_WIDTH_IN``, the text width of the
 manuscript's elsarticle layout), so the point sizes below are the printed
-sizes. Figure 5 (``panel_benchmark.py``) does not use it yet and is still
-scaled down to the text width.
+sizes.
 
 Colours come from the Okabe-Ito palette, which stays distinguishable under the
 common forms of colour-vision deficiency; lines that must be told apart also

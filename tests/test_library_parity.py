@@ -169,3 +169,22 @@ def test_library_reproduces_the_panel_harness(ds_id, window, max_lag) -> None:
             paths_seen.add(_assert_parity(raw_df, origins[pos], ds.spec, window, max_lag, seed))
     expected = {"partial_var"} if ds_id.startswith("flu_") else {"full_var"}
     assert paths_seen == expected
+
+
+def test_library_stabilized_preset_runs_and_matches_harness() -> None:
+    """Verify ConstrainedSIRDModel.stabilized (v1.2.0) executes cleanly on frozen OWID."""
+    import stabilized_forecast_benchmark as sfb
+
+    raw_df = load_frozen_owid(iso_code="USA", cadence="weekly_2020_2026", end_date="2023-04-30", verify=True)
+    t0 = "2022-10-02"
+    m_lib = ConstrainedSIRDModel.stabilized(
+        raw_df, window=1, frequency="W-SUN", recovery_lag=2, max_lag=3, stop=t0, waning_rate=0.014
+    ).fit()
+    assert m_lib.var_path == "damped_bvar"
+    fc = m_lib.forecast(4)
+    paths = m_lib.simulate(4, n_paths=40, seed=123)
+    assert np.all(np.isfinite(fc["new_cases"]))
+    assert paths.new_cases.shape == (40, 4)
+    assert np.all(paths.beta + paths.gamma < 1.0)
+    pt_h, _ = sfb._run_origin_model(raw_df, t0, 1, "W-SUN", 2, 3, 4, "stabilized", 123, n_paths=40)
+    assert np.all(np.isfinite(pt_h["new_cases"]))

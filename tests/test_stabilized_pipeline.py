@@ -117,3 +117,36 @@ def test_figure_seven_size_and_exports() -> None:
     x0, _, x1, _ = boxes[-1]
     pdf_width_in = (float(x1) - float(x0)) / 72.0
     assert lower < pdf_width_in <= upper + 1e-6
+
+
+def test_paired_tests_families_and_causal_seasonal_naive_parity() -> None:
+    sel_df = pd.read_csv(sfb.OUT_DIR / "stabilized_selection_summary.csv")
+    assert {"daily_verified_smooth", "daily_verified_raw", "weekly_2020_2026"} <= set(sel_df["dataset"])
+    assert np.all(np.isfinite(sel_df["val_smape_cases"].to_numpy(dtype=float)))
+
+    paired_df = pd.read_csv(sfb.OUT_DIR / "stabilized_paired_tests.csv")
+    assert set(paired_df["family"]) == {"global_rolling", "pooled_panel", "per_country_panel", "pathogen"}
+    assert set(paired_df["metric"]) == {"smape", "wis_log"}
+    for col in ("mean_diff", "ci95_lo", "ci95_hi", "p_value", "p_holm"):
+        assert np.all(np.isfinite(paired_df[col].to_numpy(dtype=float))), col
+
+    # Causal 7-day seasonal naive in stabilized_point_summary must match rolling_origin_per_origin.csv
+    pt_df = pd.read_csv(sfb.OUT_DIR / "stabilized_point_summary.csv")
+    ro_df = pd.read_csv(
+        REPO_ROOT / "paper" / "companion_figures" / "rolling_origin" / "rolling_origin_per_origin.csv"
+    )
+    sn_ro = ro_df[
+        (ro_df["cadence"] == "daily_verified")
+        & (ro_df["target_type"] == "raw")
+        & (ro_df["model_key"] == "seasonal_naive")
+    ]
+    for outcome in ("cases", "deaths"):
+        actual = float(
+            pt_df[
+                (pt_df["dataset"] == "daily_verified_raw")
+                & (pt_df["outcome"] == outcome)
+                & (pt_df["model"] == "persistence_ref")
+            ]["mean_smape"].iloc[0]
+        )
+        expected = float(sn_ro[f"smape_{outcome}"].mean())
+        assert abs(actual - expected) < 1e-9, f"{outcome}: {actual} != {expected}"

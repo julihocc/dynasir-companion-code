@@ -150,3 +150,19 @@ def test_paired_tests_families_and_causal_seasonal_naive_parity() -> None:
         )
         expected = float(sn_ro[f"smape_{outcome}"].mean())
         assert abs(actual - expected) < 1e-9, f"{outcome}: {actual} != {expected}"
+
+    # Verify Holm count macros and Supplementary Table S29 rows match CSV exactly
+    tex_txt = sfb.LATEX_PATH.read_text(encoding="utf-8")
+    sig_df = paired_df[paired_df["p_holm"] < 0.05]
+    expected_counts = {
+        "StabHolmTotalTests": str(len(paired_df)),
+        "StabHolmSigCount": str(len(sig_df)),
+        "StabHolmFavorCount": str(int((sig_df["mean_diff"] > 0.0).sum())),
+        "StabHolmAdverseCount": str(int((sig_df["mean_diff"] < 0.0).sum())),
+    }
+    for m_name, m_val in expected_counts.items():
+        assert f"\\newcommand{{\\{m_name}}}{{{m_val}}}" in tex_txt, m_name
+    m_rows = re.search(r"\\newcommand\{\\StabHolmSignificantTableRows\}\{(.*?)\}\n", tex_txt, re.DOTALL)
+    assert m_rows is not None
+    row_lines = [ln for ln in m_rows.group(1).strip().splitlines() if ln.strip()]
+    assert len(row_lines) == len(sig_df)

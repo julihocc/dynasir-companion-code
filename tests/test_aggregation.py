@@ -327,6 +327,7 @@ def test_manuscript_cites_figures_in_ascending_order() -> None:
         "fig:forecasting_analysis",
         "fig:panel",
         "fig:aggregation",
+        "fig:stabilized_evaluation",
     ]
     first_pos: dict[str, int] = {}
     for m in re.finditer(r"\\ref\{(fig:[^}]+)\}", article):

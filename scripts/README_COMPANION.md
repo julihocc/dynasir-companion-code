@@ -262,6 +262,12 @@ np.random.seed(42)
 random.seed(42)
 ```
 
+### 11. Project #46 Stabilized Pipeline, Conformal PID, Ensemble, `mlVAR`, and CDC NWSS `VARX`
+
+- `cdc_nwss_snapshot.py` and `frozen_nwss_loader.py`: download and SHA-256-verify the weekly population-weighted United States SARS-CoV-2 wastewater snapshot (`src/data/frozen/cdc_nwss_usa_weekly.csv`, `nwss_provenance_manifest.json`).
+- `stabilized_forecast_benchmark.py`: runs the Project #46 stabilized pipeline (`ConstrainedSIRDModel.stabilized`), causal Conformal PID calibration, quantile-median ensemble, and hierarchical `mlVAR` bottom-up summation across all canonical splits, writing CSVs under `paper/companion_figures/stabilized/`, Figure 7 (`stabilized_evaluation.pdf` and `.png`), and `paper/generated/stabilized_metrics.tex` (supports `--stage render`).
+- `wastewater_varx_benchmark.py`: evaluates stabilized DynaSIR with and without the frozen CDC NWSS wastewater covariate across the 32 held-out United States weekly origins, writing `paper/companion_figures/wastewater/` and `paper/generated/wastewater_varx_metrics.tex` (supports `--stage render`).
+
 ## Citation
 
 If you use these scripts in your research, cite the paper:

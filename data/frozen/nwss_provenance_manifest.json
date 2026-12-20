@@ -1,0 +1,14 @@
+{
+  "dataset": "CDC NWSS Public SARS-CoV-2 Wastewater Metric Data",
+  "dataset_id": "2ew6-ywp6",
+  "endpoint": "https://data.cdc.gov/resource/2ew6-ywp6.json",
+  "retrieved_utc": "2026-12-20T00:47:08Z",
+  "query_start_date": "2020-07-01",
+  "query_end_date": "2023-04-30",
+  "week_grid_start": "2020-01-12",
+  "week_grid_end": "2023-04-30",
+  "raw_records_fetched": 172176,
+  "weekly_rows": 173,
+  "csv_filename": "cdc_nwss_usa_weekly.csv",
+  "sha256": "76b59585266f6c35b488c5cab7c6dfd0b6e68721644ce1cc803909f2e40213ab"
+}
